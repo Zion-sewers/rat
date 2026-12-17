@@ -1493,9 +1493,7 @@ def test_baseline_non_object_policy_exits_2(tmp_path: Path) -> None:
     # so exit 2 must come from the policy check, not report parsing.
     report = evaluate_calibration(_five_case_set()).to_dict()
     baseline = tmp_path / "baseline.json"
-    baseline.write_text(
-        json.dumps({"policy": "garbage", "cases": report}), encoding="utf-8"
-    )
+    baseline.write_text(json.dumps({"policy": "garbage", "cases": report}), encoding="utf-8")
     with pytest.raises(SystemExit) as exc:
         main(
             [
