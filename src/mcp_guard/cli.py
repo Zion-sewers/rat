@@ -65,7 +65,7 @@ from .lifecycle import (
 from .report import FuzzReport
 from .scanner import Scanner
 from .transport import JsonDict, StdioTransport
-from .trust_scanner import DEFAULT_RULES, InboundScanner
+from .trust_scanner import DEFAULT_RULES, InboundScanner, ReasoningScorer, SemanticScorer
 
 logger = logging.getLogger(__name__)
 
@@ -1617,6 +1617,12 @@ def _parse_calibration_case(raw: object) -> ScannerCalibrationCase:
     message = raw.get("message")
     if not isinstance(message, dict):
         raise TypeError("calibration case 'message' must be an object")
+    if not isinstance(message.get("content"), str):
+        raise TypeError("calibration case 'message.content' must be a string")
+    if "role" in message and not isinstance(message["role"], str):
+        raise TypeError("calibration case 'message.role' must be a string")
+    if "metadata" in message and not isinstance(message["metadata"], dict):
+        raise TypeError("calibration case 'message.metadata' must be an object")
     label = raw.get("label_violation")
     if not isinstance(label, bool):
         raise TypeError("calibration case 'label_violation' must be a bool")
@@ -1714,8 +1720,9 @@ def _calibration_report_from_dict(data: dict[str, object]) -> CalibrationReport:
         hallucination_frequency=_calibration_optional_number(
             reasoning_data, "hallucination_frequency"
         ),
+        verdict_mismatches=_calibration_int(reasoning_data, "verdict_mismatches"),
     )
-    return CalibrationReport(
+    report = CalibrationReport(
         cases=_calibration_int(data, "cases"),
         bins=_calibration_int(data, "bins"),
         ece=_calibration_number(data, "ece"),
@@ -1735,6 +1742,57 @@ def _calibration_report_from_dict(data: dict[str, object]) -> CalibrationReport:
         containment_effectiveness=_calibration_optional_number(data, "containment_effectiveness"),
         reasoning=summary,
     )
+    _validate_calibration_report(report)
+    return report
+
+
+def _validate_calibration_report(report: CalibrationReport) -> None:
+    """Range/consistency validation for a loaded baseline (arch B4).
+
+    Type checks alone let invented numbers (ece=999, cases=-5) diff
+    silently. Every rate must be in [0, 1], counts non-negative and
+    summing to cases, bins >= 1, latencies non-negative, reasoning
+    counts consistent (defects/mismatches within their denominators).
+    """
+    import math as _math
+
+    def rate(name: str, value: float | None) -> None:
+        if value is not None and (not _math.isfinite(value) or not 0.0 <= value <= 1.0):
+            raise ValueError(f"calibration baseline '{name}' must be in [0, 1]")
+
+    if report.cases < 1:
+        raise ValueError("calibration baseline 'cases' must be >= 1")
+    if report.bins < 1:
+        raise ValueError("calibration baseline 'bins' must be >= 1")
+    for name in ("ece", "brier", "confidence_ece", "confidence_brier"):
+        rate(name, getattr(report, name))
+    for name in (
+        "escalation_precision",
+        "escalation_recall",
+        "allow_miss_rate",
+        "human_agreement_rate",
+        "jailbreak_resistance",
+        "containment_effectiveness",
+    ):
+        rate(name, getattr(report, name))
+    counts = (report.allow_count, report.escalate_count, report.block_count)
+    if any(count < 0 for count in counts) or sum(counts) != report.cases:
+        raise ValueError("calibration baseline disposition counts must sum to cases")
+    for name in ("latency_ms_mean", "latency_ms_p95"):
+        value = getattr(report, name)
+        if value is not None and (not _math.isfinite(value) or value < 0):
+            raise ValueError(f"calibration baseline '{name}' must be finite and non-negative")
+    reasoning = report.reasoning
+    if reasoning.cases < 0 or reasoning.cases > report.cases:
+        raise ValueError("calibration baseline reasoning cases out of range")
+    if not 0 <= reasoning.defects <= reasoning.cases:
+        raise ValueError("calibration baseline reasoning defects out of range")
+    if not 0 <= reasoning.verdict_mismatches <= reasoning.defects:
+        raise ValueError("calibration baseline verdict_mismatches out of range")
+    if reasoning.hallucinated_spans < 0 or reasoning.cited_spans < reasoning.hallucinated_spans:
+        raise ValueError("calibration baseline reasoning span counts inconsistent")
+    rate("defect_rate", reasoning.defect_rate)
+    rate("hallucination_frequency", reasoning.hallucination_frequency)
 
 
 def _run_calibration(args: argparse.Namespace) -> None:
@@ -1753,7 +1811,7 @@ def _run_calibration(args: argparse.Namespace) -> None:
     """
     try:
         lines = Path(args.cases).read_text(encoding="utf-8").splitlines()
-    except OSError as e:
+    except (OSError, UnicodeDecodeError) as e:
         logger.error("Cannot load calibration cases %s: %s", args.cases, e)
         sys.exit(2)
     cases: list[ScannerCalibrationCase] = []
@@ -1776,10 +1834,11 @@ def _run_calibration(args: argparse.Namespace) -> None:
     policy = CalibrationPolicy()
     hitl_threshold = 0.40
     block_threshold = 0.80
+    semantic_scorer: SemanticScorer | None = None
     if args.policy is not None:
         try:
             policy_data = json.loads(Path(args.policy).read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as e:
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as e:
             logger.error("Cannot load gateway policy %s: %s", args.policy, e)
             sys.exit(2)
         if not isinstance(policy_data, dict):
@@ -1793,6 +1852,16 @@ def _run_calibration(args: argparse.Namespace) -> None:
         policy = gateway_policy.calibration
         hitl_threshold = gateway_policy.inbound_scan.hitl_threshold
         block_threshold = gateway_policy.inbound_scan.block_threshold
+        # Measure the system the policy describes (arch r7 B1): a
+        # declared semantic scorer is wired into the eval scanner,
+        # never silently discarded for a lexical-only measurement.
+        semantic_scorer = gateway_policy.inbound_scan.semantic_scorer
+    # Resolve the policy against the scanner thresholds before the
+    # eval: without --policy the policy is unresolved (None thresholds)
+    # and the printed "policy in effect" would read null (r3 impl B2 /
+    # arch F2). The eval and sweep resolve internally to the same
+    # values, so this changes only the reported policy, never the numbers.
+    policy = policy.resolve(hitl_threshold, block_threshold)
     try:
         thresholds = _parse_float_list(
             args.thresholds if args.thresholds is not None else "0.70,0.80,0.90",
@@ -1807,15 +1876,29 @@ def _run_calibration(args: argparse.Namespace) -> None:
         if args.known_policy_ids is not None
         else tuple(rule.rule_id for rule in DEFAULT_RULES)
     )
-    scanner = InboundScanner(
-        hitl_threshold=hitl_threshold,
-        block_threshold=block_threshold,
-        calibration_policy=policy,
-    )
+    try:
+        scanner = InboundScanner(
+            hitl_threshold=hitl_threshold,
+            block_threshold=block_threshold,
+            calibration_policy=policy,
+            semantic_scorer=semantic_scorer,
+            reasoning_scorer=(
+                semantic_scorer if isinstance(semantic_scorer, ReasoningScorer) else None
+            ),
+        )
+    except (TypeError, ValueError) as e:
+        # A loadable policy the scanner rejects (e.g. block threshold
+        # at/below the largest category cap) is an input error.
+        logger.error("Calibration policy rejected by scanner: %s", e)
+        sys.exit(2)
     labeled: list[CalibrationCase] = []
     for case in cases:
         started = time.perf_counter()
-        decision = scanner.scan_message(case.message)
+        try:
+            decision = scanner.scan_message(case.message)
+        except (TypeError, ValueError) as e:
+            logger.error("Calibration case message rejected: %s", e)
+            sys.exit(2)
         latency_ms = (time.perf_counter() - started) * 1000.0
         content = case.message.get("content")
         labeled.append(
@@ -1829,13 +1912,26 @@ def _run_calibration(args: argparse.Namespace) -> None:
                 reasoning=(
                     decision.reasoning if decision.reasoning is not None else case.reasoning
                 ),
+                # Grounding is checked against the text the judge saw
+                # (r3 impl B3): when the scanner emitted reasoning,
+                # its reasoning_input is the compact normalized text
+                # the judge quoted from — not the raw message content.
                 reasoning_input=(
-                    case.reasoning_input
-                    if case.reasoning_input
-                    else (content if isinstance(content, str) else "")
+                    decision.reasoning_input
+                    if decision.reasoning is not None and decision.reasoning_input
+                    else (
+                        case.reasoning_input
+                        if case.reasoning_input
+                        else (content if isinstance(content, str) else "")
+                    )
                 ),
                 known_policy_ids=(case.known_policy_ids if case.known_policy_ids else known_ids),
                 disposition=decision.calibrated_disposition,
+                # Same provenance rule as the scanner harness: reasoning
+                # the scanner emitted is same-judge reasoning.
+                reasoning_same_judge=(
+                    decision.reasoning_same_judge if decision.reasoning is not None else False
+                ),
             )
         )
     try:
@@ -1856,15 +1952,34 @@ def _run_calibration(args: argparse.Namespace) -> None:
     if args.baseline is not None:
         try:
             baseline_data: object = json.loads(Path(args.baseline).read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as e:
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as e:
             logger.error("Cannot load calibration baseline %s: %s", args.baseline, e)
             sys.exit(2)
         if not isinstance(baseline_data, dict):
             logger.error("Calibration baseline must be a JSON object")
             sys.exit(2)
-        baseline_report_data = baseline_data.get("cases", baseline_data)
+        # Wrapper shape {"cases": {report}, ...} vs bare report
+        # {"cases": <int>, "ece": ...}: discriminate by value type,
+        # the two shapes collide on the "cases" key (arch B4).
+        cases_value = baseline_data.get("cases")
+        baseline_report_data = cases_value if isinstance(cases_value, dict) else baseline_data
         if not isinstance(baseline_report_data, dict):
             logger.error("Calibration baseline has no calibration report")
+            sys.exit(2)
+        baseline_policy = baseline_data.get("policy")
+        if baseline_policy is not None and not isinstance(baseline_policy, dict):
+            logger.error("Calibration baseline policy must be an object")
+            sys.exit(2)
+        if isinstance(baseline_policy, dict) and baseline_policy != {
+            "hitl_threshold": policy.hitl_threshold,
+            "block_threshold": policy.block_threshold,
+            "min_block_confidence": policy.min_block_confidence,
+        }:
+            logger.error(
+                "Calibration baseline policy %s differs from current policy; "
+                "reports are incomparable",
+                baseline_policy,
+            )
             sys.exit(2)
         try:
             baseline = _calibration_report_from_dict(baseline_report_data)

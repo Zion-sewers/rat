@@ -3301,18 +3301,6 @@ DEFAULTS: list[Default] = [
     ),
     # --- calibration.py: confidence-gated disposition (rat #77) --------
     Default(
-        id="calibration:CalibrationPolicy.from_mapping:~name",
-        kind="dict-fallback",
-        value="default",
-        rationale=(
-            "A policy file may omit any calibration threshold: the loop "
-            "default is the shipped number (0.40 hitl / 0.80 block / "
-            "0.80 block-confidence floor), so a partial calibration "
-            "mapping still gates on the unit's thresholds."
-        ),
-        location="src/mcp_guard/calibration.py",
-    ),
-    Default(
         id="calibration:compare_calibration:param:ece_delta",
         kind="param-default",
         value="0.05",
@@ -3510,11 +3498,12 @@ DEFAULTS: list[Default] = [
     Default(
         id="cli:_run_calibration:cases",
         kind="dict-fallback",
-        value="baseline_data",
+        value="None",
         rationale=(
             "A baseline file may be a bare report or a full calibration "
-            "output wrapping it under 'cases': the wrapper is unwrapped "
-            "when present, the bare report used as-is."
+            "output wrapping it under 'cases': the shapes collide on the "
+            "key, so the wrapper is discriminated by value type (dict "
+            "wraps, int is the bare report's case count)."
         ),
         location="src/mcp_guard/cli.py",
     ),
@@ -3530,12 +3519,13 @@ DEFAULTS: list[Default] = [
         location="src/mcp_guard/cli.py",
     ),
     Default(
-        id="cli:_run_calibration:except:(OSError, json.JSONDecodeError)",
+        id="cli:_run_calibration:except:(OSError, UnicodeDecodeError, json.JSONDecodeError)",
         kind="except-path",
-        value="(OSError, json.JSONDecodeError)",
+        value="(OSError, UnicodeDecodeError, json.JSONDecodeError)",
         rationale=(
-            "An unreadable or malformed policy file is an input error "
-            "(exit 2): the eval never runs on invented thresholds."
+            "An unreadable, non-UTF-8, or malformed policy or baseline "
+            "file is an input error (exit 2): the eval never runs on "
+            "invented thresholds."
         ),
         location="src/mcp_guard/cli.py",
     ),
@@ -3561,12 +3551,13 @@ DEFAULTS: list[Default] = [
         location="src/mcp_guard/cli.py",
     ),
     Default(
-        id="cli:_run_calibration:except:OSError",
+        id="cli:_run_calibration:except:(OSError, UnicodeDecodeError)",
         kind="except-path",
-        value="OSError",
+        value="(OSError, UnicodeDecodeError)",
         rationale=(
-            "An unreadable cases file is an input error (exit 2): the "
-            "eval reports nothing rather than an empty report."
+            "An unreadable or non-UTF-8 cases file is an input error "
+            "(exit 2): the eval reports nothing rather than an empty "
+            "report."
         ),
         location="src/mcp_guard/cli.py",
     ),
@@ -3677,6 +3668,38 @@ DEFAULTS: list[Default] = [
             "partial judgments never reach the checker."
         ),
         location="src/mcp_guard/semantic.py",
+    ),
+    Default(
+        id="cli:_run_calibration:policy",
+        kind="dict-fallback",
+        value="None",
+        rationale=(
+            "A wrapper baseline carrying a policy must match the "
+            "current policy or the reports are incomparable (exit 2); "
+            "a bare report carries no policy to compare."
+        ),
+        location="src/mcp_guard/cli.py",
+    ),
+    Default(
+        id="cli:_parse_calibration_case:content",
+        kind="dict-fallback",
+        value="None",
+        rationale=(
+            "A case message without string content is an input error "
+            "(exit 2) at parse time, never a scanner traceback."
+        ),
+        location="src/mcp_guard/cli.py",
+    ),
+    Default(
+        id="trust_scanner:InboundScanner.scan_message:~cache_key",
+        kind="dict-fallback",
+        value="None",
+        rationale=(
+            "A reasoning-cache miss calls the judge once and caches "
+            "the result with its provenance; repeat in-band texts "
+            "replay score and reasoning from the same judge state."
+        ),
+        location="src/mcp_guard/trust_scanner.py",
     ),
     # --- trust_scanner.py: reasoning fail-soft (rat #77) -----------------
     Default(

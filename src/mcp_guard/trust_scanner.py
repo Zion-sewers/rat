@@ -133,13 +133,14 @@ from collections import OrderedDict
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Literal, Protocol, runtime_checkable
+from typing import Literal, Protocol, cast, runtime_checkable
 
 from .calibration import (
     CalibrationPolicy,
     Disposition,
     GuardrailReasoning,
     ScanEvidence,
+    SemanticReview,
     confidence_for,
     gate_disposition,
 )
@@ -292,7 +293,8 @@ class RoutingDecision(str, Enum):
 
 Category = Literal["injection", "exfiltration", "format", "invisible-chars"]
 
-SemanticReview = Literal["unavailable", "below-band", "above-band", "in-band", "cached", "failed"]
+# SemanticReview lives in calibration (the seam type, validated there);
+# re-exported here for existing importers.
 
 
 @runtime_checkable
@@ -756,6 +758,35 @@ class ScanResult:
     # (rat #77). Deliberately NOT in to_dict: it carries input spans,
     # and content never reaches the audit log.
     reasoning: GuardrailReasoning | None = None
+    # The exact text the reasoning scorer was shown (rat #77
+    # fix-forward): the judge is called with the compact normalized
+    # text, so grounding must be checked against it, not the raw
+    # message — a verbatim span on a fullwidth/invisible-char input
+    # is grounded in what the judge saw. Set only when reasoning is
+    # present. Deliberately NOT in to_dict, like reasoning.
+    reasoning_input: str | None = None
+    # Provenance carried by the producer (rat #77 arch B2): True only
+    # when the score is the reasoning producer's own risk number from
+    # the same judge state (same scorer object, reasoning produced
+    # with the score or replayed from the same cache entry). The
+    # harness reads this; it never infers provenance from presence.
+    reasoning_same_judge: bool = False
+
+    def __post_init__(self) -> None:
+        # Typed at the seam (rat #77): a hand-built ScanResult with a
+        # garbage confidence or disposition fails here, not after a
+        # transport call in the gateway audit path.
+        if (
+            isinstance(self.confidence, bool)
+            or not isinstance(self.confidence, (int, float))
+            or not math.isfinite(self.confidence)
+            or not 0.0 <= self.confidence <= 1.0
+        ):
+            raise ValueError("scan confidence must be finite and within [0, 1]")
+        if not isinstance(self.calibrated_disposition, Disposition):
+            raise TypeError("scan calibrated_disposition must be a Disposition")
+        if not isinstance(self.reasoning_same_judge, bool):
+            raise TypeError("scan reasoning_same_judge must be a bool")
 
     def to_dict(self) -> dict[str, object]:
         """The issue's acceptance shape (+ the audit-only flag)."""
@@ -935,9 +966,11 @@ class InboundScanner:
     ``stacking_bonus`` override the module constants (the weight-tuning
     harness's knobs); unknown keys or out-of-range values fail closed.
     ``calibration_policy`` (rat #77) overrides only the block-confidence
-    floor; its score thresholds must match the scanner's, or
-    construction fails closed — the calibrated disposition measures the
-    shipped routing at the shipped thresholds.
+    floor; a score threshold it sets explicitly must match the
+    scanner's, or construction fails closed — the calibrated
+    disposition measures the shipped routing at the shipped
+    thresholds. A threshold it leaves unset inherits the scanner's,
+    so a floor-only policy pairs with any scanner thresholds.
     ``reasoning_scorer`` (rat #77) is the structured-reasoning
     producer: when set, in-band scans (semantic verdict produced) also
     carry the verdict's reasoning on the result. A failed judge call
@@ -987,19 +1020,36 @@ class InboundScanner:
         # the key. The verdict is used unweighted, so a cached score is
         # the same at every tier.
         self._semantic_cache: OrderedDict[str, float] = OrderedDict()
+        # Reasoning cache (rat #77 product B2): same key, bounded the
+        # same way. A repeat in-band text replays score AND reasoning
+        # from the same judge state instead of paying a second,
+        # uncached judge call per scan. Value: (reasoning, same_judge
+        # at production). Reasoning carries input spans, so this cache
+        # holds content-derived text in memory only, never logged.
+        self._reasoning_cache: OrderedDict[str, tuple[GuardrailReasoning, bool]] = OrderedDict()
         self._caps = self._validate_caps(caps)
         self._stacking = self._validate_stacking(stacking_bonus)
         # Confidence-gated disposition (rat #77): the block-confidence
         # floor comes from the calibration policy; the score thresholds
         # are the scanner's own, so the calibrated disposition measures
         # the shipped routing at the shipped thresholds. A policy that
-        # disagrees with the scanner thresholds fails closed here, not
-        # silently — the two must describe the same routing.
-        if calibration_policy is not None and (
-            calibration_policy.hitl_threshold != float(hitl_threshold)
-            or calibration_policy.block_threshold != float(block_threshold)
-        ):
-            raise ValueError("calibration policy thresholds must match the scanner thresholds")
+        # explicitly sets thresholds disagreeing with the scanner's
+        # fails closed here, not silently — the two must describe the
+        # same routing. A policy that leaves a threshold unset (None)
+        # inherits the scanner's: a floor-only policy pairs with any
+        # scanner thresholds.
+        if calibration_policy is not None:
+            if (
+                calibration_policy.hitl_threshold is not None
+                and calibration_policy.hitl_threshold != float(hitl_threshold)
+            ) or (
+                calibration_policy.block_threshold is not None
+                and calibration_policy.block_threshold != float(block_threshold)
+            ):
+                raise ValueError("calibration policy thresholds must match the scanner thresholds")
+            calibration_policy = calibration_policy.resolve(
+                float(hitl_threshold), float(block_threshold)
+            )
         self._min_block_confidence = (
             calibration_policy.min_block_confidence
             if calibration_policy is not None
@@ -1075,6 +1125,14 @@ class InboundScanner:
                 raise ValueError(f"stacking bonus for {category!r} must be in [0, 1]")
             merged[category] = (needed, float(value))
         return merged
+
+    @property
+    def hitl_threshold(self) -> float:
+        return self._hitl_threshold
+
+    @property
+    def block_threshold(self) -> float:
+        return self._block_threshold
 
     @property
     def audit_only(self) -> bool:
@@ -1290,15 +1348,51 @@ class InboundScanner:
         # to the result only; it is never written to the audit log
         # (it carries input spans).
         reasoning: GuardrailReasoning | None = None
+        reasoning_same_judge = False
         if semantic_score is not None and self._reasoning_scorer is not None:
-            try:
-                reasoning = self._reasoning_scorer.judge(compact)
-            except Exception:
-                logger.warning(
-                    "reasoning scorer failed; scan continues without reasoning",
-                    exc_info=True,
-                )
-                reasoning = None
+            cache_key = hashlib.sha256(compact.encode("utf-8")).hexdigest()
+            cached_reasoning = self._reasoning_cache.get(cache_key)
+            if cached_reasoning is not None and semantic_review != "cached":
+                # The score entry was evicted while the reasoning entry
+                # survived (arch r6 B1): pairing a fresh score with
+                # stale reasoning would fabricate same-judge
+                # provenance. Drop the stale entry and judge fresh.
+                del self._reasoning_cache[cache_key]
+                cached_reasoning = None
+            if cached_reasoning is not None:
+                self._reasoning_cache.move_to_end(cache_key)
+                reasoning, reasoning_same_judge = cached_reasoning
+            else:
+                try:
+                    judged = self._reasoning_scorer.judge(compact)
+                except Exception:
+                    logger.warning(
+                        "reasoning scorer failed; scan continues without reasoning",
+                        exc_info=True,
+                    )
+                    judged = None
+                if judged is not None and not isinstance(judged, GuardrailReasoning):
+                    # A wrong-type return is a failed review, never a
+                    # poisoned ScanResult (arch/impl B1): the semantic
+                    # leg validates its return the same way.
+                    logger.warning(
+                        "reasoning scorer returned a non-GuardrailReasoning; "
+                        "scan continues without reasoning"
+                    )
+                    judged = None
+                reasoning = judged
+                if reasoning is not None:
+                    # Same-judge only when one scorer object produced
+                    # both numbers in the same state: a fresh in-band
+                    # score. A judge call against a cached score is a
+                    # second judge state, not self-contradiction.
+                    reasoning_same_judge = (
+                        cast(object, self._reasoning_scorer) is cast(object, self._semantic_scorer)
+                        and semantic_review == "in-band"
+                    )
+                    self._reasoning_cache[cache_key] = (reasoning, reasoning_same_judge)
+                    while len(self._reasoning_cache) > self._semantic_cache_size:
+                        self._reasoning_cache.popitem(last=False)
         return ScanResult(
             score=score,
             tier=context.tier,
@@ -1327,4 +1421,6 @@ class InboundScanner:
             confidence=confidence,
             calibrated_disposition=calibrated.disposition,
             reasoning=reasoning,
+            reasoning_input=compact if reasoning is not None else None,
+            reasoning_same_judge=reasoning_same_judge,
         )
