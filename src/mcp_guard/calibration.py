@@ -1165,12 +1165,8 @@ def compare_calibration(
             return None
         return round(current_value - baseline_value, 4)
 
-    precision_change = change(
-        current.escalation_precision, baseline.escalation_precision
-    )
-    agreement_change = change(
-        current.human_agreement_rate, baseline.human_agreement_rate
-    )
+    precision_change = change(current.escalation_precision, baseline.escalation_precision)
+    agreement_change = change(current.human_agreement_rate, baseline.human_agreement_rate)
     ece_change = round(current.ece - baseline.ece, 4)
     confidence_ece_change = round(current.confidence_ece - baseline.confidence_ece, 4)
     allow_miss_change = change(current.allow_miss_rate, baseline.allow_miss_rate)

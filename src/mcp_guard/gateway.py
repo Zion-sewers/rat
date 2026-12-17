@@ -700,9 +700,7 @@ class AuditEvent:
     intake_truncated_fields: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
-        if self.scan_disposition is not None and not isinstance(
-            self.scan_disposition, Disposition
-        ):
+        if self.scan_disposition is not None and not isinstance(self.scan_disposition, Disposition):
             raise TypeError("audit scan_disposition must be a Disposition or None")
         if self.scan_reasoning_verdict is not None and not isinstance(
             self.scan_reasoning_verdict, bool
