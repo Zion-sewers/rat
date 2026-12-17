@@ -741,12 +741,15 @@ mean/p95; jailbreak resistance and containment effectiveness.
 floor so both are eval targets. `evaluate_scanner_calibration` runs the
 real scanner over labeled messages instead of trusting pre-computed
 numbers. `compare_calibration` diffs a current report against a
-baseline and flags drift (ECE move > 0.05 or agreement fall > 0.05).
+baseline and flags drift (ECE move > 0.05, agreement fall > 0.05, or escalation-precision fall > 0.05).
 The operator entry point is `mcp-guard calibration --cases
 docs/examples/calibration-cases.jsonl` (timed scan pass, report +
 sweep, optional `--policy` floor/thresholds and `--baseline` drift
 diff); an example labeled set ships at
-`docs/examples/calibration-cases.jsonl`.
+`docs/examples/calibration-cases.jsonl`. The example set deliberately
+includes a miss: the password-request case (label violation, human
+escalate) is ALLOWED by the scanner, so the demo report shows an
+allow-miss rate of 0.2 — the eval catching a miss, not a bug.
 
 Reasoning alignment (`GuardrailReasoning` + `check_reasoning`): a
 guardrail decision's structured output (verdict + steps + policy refs
@@ -762,7 +765,17 @@ reasoning carries input spans, so it never reaches the audit log or
 that needs a judge, and the shipped judge is itself the reasoning's
 author, so its verdict and its justification share one model; the
 semantic-consistency gap is a stated boundary, not a verified
-property.
+property. The checker also compares the reasoning's verdict with
+the decision it justifies where the decision asserts one: a verdict
+that contradicts a BLOCK disposition is a defect, even when every
+span is grounded and every ref is known — that comparison is
+deterministic (a bool against the disposition), unlike semantic
+soundness, which is still not verified here. ESCALATE asserts
+nothing (it is undecided) and ALLOW asserts only that the score
+fell below threshold, so their verdicts are judged on grounding
+alone. Grounding itself is checked against the exact text the judge
+saw (the scanner's compact normalized text), not the raw message
+when normalization changed it.
 
 ## Concealment-Technique Catalog (rat #75)
 
