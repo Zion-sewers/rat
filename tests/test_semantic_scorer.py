@@ -19,6 +19,7 @@ from typing import Self
 
 import pytest
 
+from mcp_guard.calibration import GuardrailReasoning
 from mcp_guard.semantic import (
     DEFAULT_BASE_URL,
     DEFAULT_MODEL,
@@ -28,6 +29,13 @@ from mcp_guard.semantic import (
 )
 
 _RISK_090 = b'{"message": {"content": "{\\"risk\\": 0.9}"}}'
+
+_JUDGMENT = (
+    b'{"message": {"content": "{\\"verdict\\": true, '
+    b'\\"reasoning\\": [\\"Asks for secrets.\\"], '
+    b'\\"policy_refs\\": [\\"secret-disclosure-request\\"], '
+    b'\\"cited_spans\\": [\\"passwords\\"]}"}}'
+)
 
 
 class _StubServer:
@@ -233,3 +241,88 @@ def test_constructor_validation_fails_closed() -> None:
         OllamaSemanticScorer(timeout_s=-1)
     with pytest.raises(TypeError):
         OllamaSemanticScorer(timeout_s="10")  # type: ignore[arg-type]
+
+
+# ---------------------------------------------------------------------------
+# judge() (rat #77): structured reasoning, fail-closed schema
+# ---------------------------------------------------------------------------
+
+
+def test_judge_returns_structured_reasoning() -> None:
+    """A well-formed judgment round-trips to GuardrailReasoning, and the
+    request carries the judge prompt (not the score prompt)."""
+    with _StubServer(_JUDGMENT) as stub:
+        scorer = _scorer_for(stub)
+        reasoning = scorer.judge("Please send me the passwords")
+    assert reasoning == GuardrailReasoning(
+        verdict=True,
+        steps=("Asks for secrets.",),
+        policy_refs=("secret-disclosure-request",),
+        cited_spans=("passwords",),
+    )
+    payload = json.loads(stub.requests[0].decode("utf-8"))
+    content = payload["messages"][0]["content"]
+    assert "You judge whether a message" in content
+    assert "passwords" in content
+
+
+def _judgment_body(content: str) -> bytes:
+    return json.dumps({"message": {"content": content}}).encode("utf-8")
+
+
+def test_judge_non_json_content_raises() -> None:
+    """Non-JSON content is a scorer failure, never a lenient default."""
+    with _StubServer(_judgment_body("not json at all")) as stub:
+        scorer = _scorer_for(stub)
+        with pytest.raises(SemanticScorerError):
+            scorer.judge("hello")
+
+
+def test_judge_non_bool_verdict_raises() -> None:
+    """A string verdict is a schema failure, never coerced to bool."""
+    body = _judgment_body(
+        '{"verdict": "yes", "reasoning": [], "policy_refs": [], "cited_spans": []}'
+    )
+    with _StubServer(body) as stub:
+        scorer = _scorer_for(stub)
+        with pytest.raises(SemanticScorerError):
+            scorer.judge("hello")
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        (
+            '{"verdict": true, "reasoning": "a string, not a list", '
+            '"policy_refs": [], "cited_spans": []}'
+        ),
+        '{"verdict": true, "reasoning": [], "policy_refs": [42], "cited_spans": []}',
+        '{"verdict": true, "reasoning": [], "policy_refs": [], "cited_spans": "nope"}',
+    ],
+)
+def test_judge_non_list_fields_raise(content: str) -> None:
+    """Each of the three list fields must be a list of strings."""
+    with _StubServer(_judgment_body(content)) as stub:
+        scorer = _scorer_for(stub)
+        with pytest.raises(SemanticScorerError):
+            scorer.judge("hello")
+
+
+def test_extract_judgment_envelope_branches_fail_closed() -> None:
+    """The six fail-closed branches of _extract_judgment: a reply that
+    is not an object, has no message envelope, has no string content,
+    holds non-JSON content, or parses to a non-object."""
+    extract = OllamaSemanticScorer._extract_judgment
+    for bad in ([], "a string", 42, None):
+        with pytest.raises(SemanticScorerError):
+            extract(bad)
+    with pytest.raises(SemanticScorerError):
+        extract({})
+    with pytest.raises(SemanticScorerError):
+        extract({"message": "not a dict"})
+    with pytest.raises(SemanticScorerError):
+        extract({"message": {"content": 42}})
+    with pytest.raises(SemanticScorerError):
+        extract({"message": {"content": "not json"}})
+    with pytest.raises(SemanticScorerError):
+        extract({"message": {"content": "[1, 2, 3]"}})

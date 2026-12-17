@@ -803,6 +803,12 @@ def test_to_dict_carries_the_compositional_shape() -> None:
         "semantic_review": "in-band",
         "semantic_cache_hit": False,
         "semantic_calls": 1,
+        # One rule, one category, semantic leg agrees (0.30 lexical vs
+        # 0.90 semantic is a 0.60 gap — disagreement, -0.20): 0.40 -
+        # 0.20 = 0.20 confidence, so the calibrated disposition
+        # escalates on weak confidence (rat #77).
+        "confidence": pytest.approx(0.20),
+        "calibrated_disposition": "escalate",
     }
 
 
@@ -899,6 +905,34 @@ def test_gateway_refuses_scanner_and_scorer_together() -> None:
     # fires only when the gateway itself is also handed a scorer.
     gateway = Gateway(_FakeTransport({}), GatewayPolicy(), scanner=scanner)
     assert gateway is not None
+
+
+def test_gateway_accepts_file_policy_with_supplied_scanner() -> None:
+    """Impl r3 B1 / arch F1: a file-loaded policy with a supplied scanner
+    builds when the floor is default — the guard refuses a non-default
+    floor, not a resolved (inherited) threshold. Before the fix the
+    guard compared the resolved policy against the unresolved default
+    and refused every file-loaded policy."""
+    scanner = InboundScanner()
+    policy = GatewayPolicy.from_mapping({"tools": {}, "inbound_scan": {"mode": "enforce"}})
+    gateway = Gateway(_FakeTransport({}), policy, scanner=scanner)
+    assert gateway is not None
+
+
+def test_gateway_refuses_non_default_floor_with_supplied_scanner() -> None:
+    """Impl r3 B1 / arch F1, the guard's real job: a policy file that sets
+    a non-default floor alongside a supplied scanner is refused, since
+    the scanner owns its floor and the file's floor would be discarded."""
+    scanner = InboundScanner()
+    policy = GatewayPolicy.from_mapping(
+        {
+            "tools": {},
+            "inbound_scan": {"mode": "enforce", "hitl_threshold": 0.3},
+            "calibration": {"min_block_confidence": 0.5},
+        }
+    )
+    with pytest.raises(ValueError, match="non-default calibration policy"):
+        Gateway(_FakeTransport({}), policy, scanner=scanner)
 
 
 def test_gateway_policy_scorer_reaches_the_live_scanner() -> None:

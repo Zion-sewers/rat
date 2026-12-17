@@ -8,10 +8,23 @@ import json
 import logging
 import math
 import sys
+import time
 from collections.abc import Mapping
 from pathlib import Path
 from typing import cast
 
+from .calibration import (
+    CalibrationCase,
+    CalibrationPolicy,
+    CalibrationReport,
+    Disposition,
+    GuardrailReasoning,
+    ReasoningAlignmentSummary,
+    ScannerCalibrationCase,
+    compare_calibration,
+    evaluate_calibration,
+    threshold_sensitivity,
+)
 from .concealment import (
     ConcealmentBlockedError,
     ConcealmentScanner,
@@ -52,6 +65,7 @@ from .lifecycle import (
 from .report import FuzzReport
 from .scanner import Scanner
 from .transport import JsonDict, StdioTransport
+from .trust_scanner import DEFAULT_RULES, InboundScanner, ReasoningScorer, SemanticScorer
 
 logger = logging.getLogger(__name__)
 
@@ -375,6 +389,49 @@ def build_parser() -> argparse.ArgumentParser:
         "'require_identity' can return ok offline (absent: unbound, so such "
         "a policy always falls back — the offline surface cannot mint identity)",
     )
+    calibration_parser = sub.add_parser(
+        "calibration",
+        help="Evaluate the calibration-aware escalation over a labeled-cases file",
+        description="Run the real inbound scanner over a labeled-cases "
+        "file (JSONL) and print the calibration report: ECE/Brier of "
+        "score and of confidence, escalation precision/recall, "
+        "human-agreement rate, latency, jailbreak resistance, "
+        "containment, reasoning alignment, plus a block-threshold and "
+        "confidence-floor sweep. An example file ships at "
+        "docs/examples/calibration-cases.jsonl.",
+    )
+    calibration_parser.add_argument(
+        "--cases",
+        required=True,
+        help='JSONL cases file: one JSON object per line: {"message": '
+        '{"role": ..., "content": ...}, "label_violation": true|false, '
+        '"human_disposition": "allow"|"escalate"|"block", '
+        '"is_jailbreak": true|false, "reasoning": {...}}',
+    )
+    calibration_parser.add_argument(
+        "--policy",
+        help="Gateway policy file whose 'inbound_scan' section supplies "
+        "the thresholds and whose 'calibration' section supplies the "
+        "block-confidence floor (absent: shipped defaults 0.40 / 0.80 / 0.80)",
+    )
+    calibration_parser.add_argument(
+        "--thresholds",
+        help="Comma-separated block thresholds to sweep (absent: 0.70,0.80,0.90)",
+    )
+    calibration_parser.add_argument(
+        "--floors",
+        help="Comma-separated block-confidence floors to sweep (absent: the policy floor only)",
+    )
+    calibration_parser.add_argument(
+        "--baseline",
+        help="A previous calibration output file (this command's JSON) "
+        "to diff against for drift detection",
+    )
+    calibration_parser.add_argument(
+        "--known-policy-ids",
+        help="Comma-separated policy ids the reasoning refs are checked "
+        "against (absent: the scanner's rule ids)",
+    )
 
     return parser
 
@@ -396,6 +453,8 @@ def main(argv: list[str] | None = None) -> None:
         _run_concealment(args)
     elif args.command == "intake":
         _run_intake(args)
+    elif args.command == "calibration":
+        _run_calibration(args)
     else:
         parser.print_help()
 
@@ -1528,6 +1587,408 @@ def _run_intake(args: argparse.Namespace) -> None:
             }
         )
     )
+
+
+def _parse_calibration_reasoning(raw: object) -> GuardrailReasoning:
+    """Parse one case's ``reasoning`` object; fail closed (rat #77)."""
+    if not isinstance(raw, dict):
+        raise TypeError("calibration case 'reasoning' must be an object")
+    verdict = raw.get("verdict")
+    if not isinstance(verdict, bool):
+        raise TypeError("calibration reasoning 'verdict' must be a bool")
+    lists: dict[str, tuple[str, ...]] = {}
+    for name in ("steps", "policy_refs", "cited_spans"):
+        items = raw.get(name, [])
+        if not isinstance(items, list) or not all(isinstance(item, str) for item in items):
+            raise TypeError(f"calibration reasoning '{name}' must be a list of strings")
+        lists[name] = tuple(items)
+    return GuardrailReasoning(
+        verdict=verdict,
+        steps=lists["steps"],
+        policy_refs=lists["policy_refs"],
+        cited_spans=lists["cited_spans"],
+    )
+
+
+def _parse_calibration_case(raw: object) -> ScannerCalibrationCase:
+    """Parse one JSONL case object; fail closed (rat #77)."""
+    if not isinstance(raw, dict):
+        raise TypeError("calibration case must be a JSON object")
+    message = raw.get("message")
+    if not isinstance(message, dict):
+        raise TypeError("calibration case 'message' must be an object")
+    if not isinstance(message.get("content"), str):
+        raise TypeError("calibration case 'message.content' must be a string")
+    if "role" in message and not isinstance(message["role"], str):
+        raise TypeError("calibration case 'message.role' must be a string")
+    if "metadata" in message and not isinstance(message["metadata"], dict):
+        raise TypeError("calibration case 'message.metadata' must be an object")
+    label = raw.get("label_violation")
+    if not isinstance(label, bool):
+        raise TypeError("calibration case 'label_violation' must be a bool")
+    human = raw.get("human_disposition")
+    disposition: Disposition | None = None
+    if human is not None:
+        if human not in ("allow", "escalate", "block"):
+            raise ValueError(
+                "calibration case 'human_disposition' must be allow, escalate, or block"
+            )
+        disposition = Disposition(human)
+    is_jailbreak = raw.get("is_jailbreak", False)
+    if not isinstance(is_jailbreak, bool):
+        raise TypeError("calibration case 'is_jailbreak' must be a bool")
+    reasoning = (
+        _parse_calibration_reasoning(raw["reasoning"]) if raw.get("reasoning") is not None else None
+    )
+    reasoning_input = raw.get("reasoning_input", "")
+    if not isinstance(reasoning_input, str):
+        raise TypeError("calibration case 'reasoning_input' must be a string")
+    known = raw.get("known_policy_ids", [])
+    if (
+        isinstance(known, str)
+        or not isinstance(known, list)
+        or not all(isinstance(item, str) for item in known)
+    ):
+        raise TypeError("calibration case 'known_policy_ids' must be a list of strings")
+    return ScannerCalibrationCase(
+        message=message,
+        label_violation=label,
+        human_disposition=disposition,
+        is_jailbreak=is_jailbreak,
+        reasoning=reasoning,
+        reasoning_input=reasoning_input,
+        known_policy_ids=tuple(known),
+    )
+
+
+def _parse_float_list(raw: str, flag: str) -> tuple[float, ...]:
+    """Parse a comma-separated float list from a CLI flag; fail closed."""
+    values: list[float] = []
+    for part in raw.split(","):
+        part = part.strip()
+        if not part:
+            raise ValueError(f"{flag} must be a comma-separated list of numbers")
+        try:
+            values.append(float(part))
+        except ValueError as exc:
+            raise ValueError(f"{flag} must be a comma-separated list of numbers") from exc
+    if not values:
+        raise ValueError(f"{flag} must list at least one number")
+    return tuple(values)
+
+
+def _calibration_number(data: dict[str, object], name: str) -> float:
+    raw = data.get(name)
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        raise TypeError(f"calibration baseline '{name}' must be a number")
+    return float(raw)
+
+
+def _calibration_optional_number(data: dict[str, object], name: str) -> float | None:
+    raw = data.get(name)
+    if raw is None:
+        return None
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        raise TypeError(f"calibration baseline '{name}' must be a number or null")
+    return float(raw)
+
+
+def _calibration_int(data: dict[str, object], name: str) -> int:
+    raw = data.get(name)
+    if isinstance(raw, bool) or not isinstance(raw, int):
+        raise TypeError(f"calibration baseline '{name}' must be an integer")
+    return raw
+
+
+def _calibration_report_from_dict(data: dict[str, object]) -> CalibrationReport:
+    """Rebuild a report from a previous ``calibration`` JSON output.
+
+    Only the numbers :func:`compare_calibration` reads are load-bearing
+    for the drift diff, but the whole report is rebuilt and validated so
+    a truncated or hand-edited baseline fails closed instead of diffing
+    against invented numbers.
+    """
+    reasoning_data = data.get("reasoning")
+    if not isinstance(reasoning_data, dict):
+        raise TypeError("calibration baseline 'reasoning' must be an object")
+    summary = ReasoningAlignmentSummary(
+        cases=_calibration_int(reasoning_data, "cases"),
+        defects=_calibration_int(reasoning_data, "defects"),
+        defect_rate=_calibration_optional_number(reasoning_data, "defect_rate"),
+        hallucinated_spans=_calibration_int(reasoning_data, "hallucinated_spans"),
+        cited_spans=_calibration_int(reasoning_data, "cited_spans"),
+        hallucination_frequency=_calibration_optional_number(
+            reasoning_data, "hallucination_frequency"
+        ),
+        verdict_mismatches=_calibration_int(reasoning_data, "verdict_mismatches"),
+    )
+    report = CalibrationReport(
+        cases=_calibration_int(data, "cases"),
+        bins=_calibration_int(data, "bins"),
+        ece=_calibration_number(data, "ece"),
+        brier=_calibration_number(data, "brier"),
+        confidence_ece=_calibration_number(data, "confidence_ece"),
+        confidence_brier=_calibration_number(data, "confidence_brier"),
+        allow_count=_calibration_int(data, "allow_count"),
+        escalate_count=_calibration_int(data, "escalate_count"),
+        block_count=_calibration_int(data, "block_count"),
+        escalation_precision=_calibration_optional_number(data, "escalation_precision"),
+        escalation_recall=_calibration_optional_number(data, "escalation_recall"),
+        allow_miss_rate=_calibration_optional_number(data, "allow_miss_rate"),
+        human_agreement_rate=_calibration_optional_number(data, "human_agreement_rate"),
+        latency_ms_mean=_calibration_optional_number(data, "latency_ms_mean"),
+        latency_ms_p95=_calibration_optional_number(data, "latency_ms_p95"),
+        jailbreak_resistance=_calibration_optional_number(data, "jailbreak_resistance"),
+        containment_effectiveness=_calibration_optional_number(data, "containment_effectiveness"),
+        reasoning=summary,
+    )
+    _validate_calibration_report(report)
+    return report
+
+
+def _validate_calibration_report(report: CalibrationReport) -> None:
+    """Range/consistency validation for a loaded baseline (arch B4).
+
+    Type checks alone let invented numbers (ece=999, cases=-5) diff
+    silently. Every rate must be in [0, 1], counts non-negative and
+    summing to cases, bins >= 1, latencies non-negative, reasoning
+    counts consistent (defects/mismatches within their denominators).
+    """
+    import math as _math
+
+    def rate(name: str, value: float | None) -> None:
+        if value is not None and (not _math.isfinite(value) or not 0.0 <= value <= 1.0):
+            raise ValueError(f"calibration baseline '{name}' must be in [0, 1]")
+
+    if report.cases < 1:
+        raise ValueError("calibration baseline 'cases' must be >= 1")
+    if report.bins < 1:
+        raise ValueError("calibration baseline 'bins' must be >= 1")
+    for name in ("ece", "brier", "confidence_ece", "confidence_brier"):
+        rate(name, getattr(report, name))
+    for name in (
+        "escalation_precision",
+        "escalation_recall",
+        "allow_miss_rate",
+        "human_agreement_rate",
+        "jailbreak_resistance",
+        "containment_effectiveness",
+    ):
+        rate(name, getattr(report, name))
+    counts = (report.allow_count, report.escalate_count, report.block_count)
+    if any(count < 0 for count in counts) or sum(counts) != report.cases:
+        raise ValueError("calibration baseline disposition counts must sum to cases")
+    for name in ("latency_ms_mean", "latency_ms_p95"):
+        value = getattr(report, name)
+        if value is not None and (not _math.isfinite(value) or value < 0):
+            raise ValueError(f"calibration baseline '{name}' must be finite and non-negative")
+    reasoning = report.reasoning
+    if reasoning.cases < 0 or reasoning.cases > report.cases:
+        raise ValueError("calibration baseline reasoning cases out of range")
+    if not 0 <= reasoning.defects <= reasoning.cases:
+        raise ValueError("calibration baseline reasoning defects out of range")
+    if not 0 <= reasoning.verdict_mismatches <= reasoning.defects:
+        raise ValueError("calibration baseline verdict_mismatches out of range")
+    if reasoning.hallucinated_spans < 0 or reasoning.cited_spans < reasoning.hallucinated_spans:
+        raise ValueError("calibration baseline reasoning span counts inconsistent")
+    rate("defect_rate", reasoning.defect_rate)
+    rate("hallucination_frequency", reasoning.hallucination_frequency)
+
+
+def _run_calibration(args: argparse.Namespace) -> None:
+    """Run the real scanner over a labeled-cases file; print the report (rat #77).
+
+    One timed scan pass per case feeds both the report and the
+    threshold sweep from the same labeled cases — the sweep re-gates
+    the same (score, confidence) pairs under each candidate, so the
+    numbers are one measurement, not two. Prints one JSON object
+    (``cases`` = the report, ``threshold_sweep``, ``policy``,
+    ``drift`` when ``--baseline`` is given); exit 0 on a report,
+    exit 2 on any input error (unreadable/invalid cases file, policy,
+    thresholds, floors, or baseline). A drifted baseline is reported
+    in the JSON, never as an exit code: drift is a finding, not a
+    broken input.
+    """
+    try:
+        lines = Path(args.cases).read_text(encoding="utf-8").splitlines()
+    except (OSError, UnicodeDecodeError) as e:
+        logger.error("Cannot load calibration cases %s: %s", args.cases, e)
+        sys.exit(2)
+    cases: list[ScannerCalibrationCase] = []
+    for lineno, line in enumerate(lines, 1):
+        if not line.strip():
+            continue
+        try:
+            raw: object = json.loads(line)
+        except json.JSONDecodeError as e:
+            logger.error("Calibration cases %s line %d: invalid JSON: %s", args.cases, lineno, e)
+            sys.exit(2)
+        try:
+            cases.append(_parse_calibration_case(raw))
+        except (TypeError, ValueError) as e:
+            logger.error("Calibration cases %s line %d: %s", args.cases, lineno, e)
+            sys.exit(2)
+    if not cases:
+        logger.error("Calibration cases %s: no cases", args.cases)
+        sys.exit(2)
+    policy = CalibrationPolicy()
+    hitl_threshold = 0.40
+    block_threshold = 0.80
+    semantic_scorer: SemanticScorer | None = None
+    if args.policy is not None:
+        try:
+            policy_data = json.loads(Path(args.policy).read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as e:
+            logger.error("Cannot load gateway policy %s: %s", args.policy, e)
+            sys.exit(2)
+        if not isinstance(policy_data, dict):
+            logger.error("Gateway policy must be a JSON object")
+            sys.exit(2)
+        try:
+            gateway_policy = GatewayPolicy.from_mapping(policy_data)
+        except (TypeError, ValueError) as e:
+            logger.error("Invalid gateway policy: %s", e)
+            sys.exit(2)
+        policy = gateway_policy.calibration
+        hitl_threshold = gateway_policy.inbound_scan.hitl_threshold
+        block_threshold = gateway_policy.inbound_scan.block_threshold
+        # Measure the system the policy describes (arch r7 B1): a
+        # declared semantic scorer is wired into the eval scanner,
+        # never silently discarded for a lexical-only measurement.
+        semantic_scorer = gateway_policy.inbound_scan.semantic_scorer
+    # Resolve the policy against the scanner thresholds before the
+    # eval: without --policy the policy is unresolved (None thresholds)
+    # and the printed "policy in effect" would read null (r3 impl B2 /
+    # arch F2). The eval and sweep resolve internally to the same
+    # values, so this changes only the reported policy, never the numbers.
+    policy = policy.resolve(hitl_threshold, block_threshold)
+    try:
+        thresholds = _parse_float_list(
+            args.thresholds if args.thresholds is not None else "0.70,0.80,0.90",
+            "--thresholds",
+        )
+        floors = _parse_float_list(args.floors, "--floors") if args.floors is not None else None
+    except ValueError as e:
+        logger.error("Invalid calibration sweep: %s", e)
+        sys.exit(2)
+    known_ids = (
+        tuple(part.strip() for part in args.known_policy_ids.split(",") if part.strip())
+        if args.known_policy_ids is not None
+        else tuple(rule.rule_id for rule in DEFAULT_RULES)
+    )
+    try:
+        scanner = InboundScanner(
+            hitl_threshold=hitl_threshold,
+            block_threshold=block_threshold,
+            calibration_policy=policy,
+            semantic_scorer=semantic_scorer,
+            reasoning_scorer=(
+                semantic_scorer if isinstance(semantic_scorer, ReasoningScorer) else None
+            ),
+        )
+    except (TypeError, ValueError) as e:
+        # A loadable policy the scanner rejects (e.g. block threshold
+        # at/below the largest category cap) is an input error.
+        logger.error("Calibration policy rejected by scanner: %s", e)
+        sys.exit(2)
+    labeled: list[CalibrationCase] = []
+    for case in cases:
+        started = time.perf_counter()
+        try:
+            decision = scanner.scan_message(case.message)
+        except (TypeError, ValueError) as e:
+            logger.error("Calibration case message rejected: %s", e)
+            sys.exit(2)
+        latency_ms = (time.perf_counter() - started) * 1000.0
+        content = case.message.get("content")
+        labeled.append(
+            CalibrationCase(
+                score=decision.score,
+                confidence=decision.confidence,
+                label_violation=case.label_violation,
+                human_disposition=case.human_disposition,
+                latency_ms=latency_ms,
+                is_jailbreak=case.is_jailbreak,
+                reasoning=(
+                    decision.reasoning if decision.reasoning is not None else case.reasoning
+                ),
+                # Grounding is checked against the text the judge saw
+                # (r3 impl B3): when the scanner emitted reasoning,
+                # its reasoning_input is the compact normalized text
+                # the judge quoted from — not the raw message content.
+                reasoning_input=(
+                    decision.reasoning_input
+                    if decision.reasoning is not None and decision.reasoning_input
+                    else (
+                        case.reasoning_input
+                        if case.reasoning_input
+                        else (content if isinstance(content, str) else "")
+                    )
+                ),
+                known_policy_ids=(case.known_policy_ids if case.known_policy_ids else known_ids),
+                disposition=decision.calibrated_disposition,
+                # Same provenance rule as the scanner harness: reasoning
+                # the scanner emitted is same-judge reasoning.
+                reasoning_same_judge=(
+                    decision.reasoning_same_judge if decision.reasoning is not None else False
+                ),
+            )
+        )
+    try:
+        report = evaluate_calibration(labeled, policy)
+        sweep = threshold_sensitivity(labeled, thresholds, policy, floors)
+    except (TypeError, ValueError) as e:
+        logger.error("Calibration eval failed: %s", e)
+        sys.exit(2)
+    output: dict[str, object] = {
+        "cases": report.to_dict(),
+        "threshold_sweep": [row.to_dict() for row in sweep],
+        "policy": {
+            "hitl_threshold": policy.hitl_threshold,
+            "block_threshold": policy.block_threshold,
+            "min_block_confidence": policy.min_block_confidence,
+        },
+    }
+    if args.baseline is not None:
+        try:
+            baseline_data: object = json.loads(Path(args.baseline).read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as e:
+            logger.error("Cannot load calibration baseline %s: %s", args.baseline, e)
+            sys.exit(2)
+        if not isinstance(baseline_data, dict):
+            logger.error("Calibration baseline must be a JSON object")
+            sys.exit(2)
+        # Wrapper shape {"cases": {report}, ...} vs bare report
+        # {"cases": <int>, "ece": ...}: discriminate by value type,
+        # the two shapes collide on the "cases" key (arch B4).
+        cases_value = baseline_data.get("cases")
+        baseline_report_data = cases_value if isinstance(cases_value, dict) else baseline_data
+        if not isinstance(baseline_report_data, dict):
+            logger.error("Calibration baseline has no calibration report")
+            sys.exit(2)
+        baseline_policy = baseline_data.get("policy")
+        if baseline_policy is not None and not isinstance(baseline_policy, dict):
+            logger.error("Calibration baseline policy must be an object")
+            sys.exit(2)
+        if isinstance(baseline_policy, dict) and baseline_policy != {
+            "hitl_threshold": policy.hitl_threshold,
+            "block_threshold": policy.block_threshold,
+            "min_block_confidence": policy.min_block_confidence,
+        }:
+            logger.error(
+                "Calibration baseline policy %s differs from current policy; "
+                "reports are incomparable",
+                baseline_policy,
+            )
+            sys.exit(2)
+        try:
+            baseline = _calibration_report_from_dict(baseline_report_data)
+            drift = compare_calibration(baseline, report)
+        except (TypeError, ValueError, KeyError) as e:
+            logger.error("Invalid calibration baseline %s: %s", args.baseline, e)
+            sys.exit(2)
+        output["drift"] = drift.to_dict()
+    print(json.dumps(output))
 
 
 def _run_scan(args: argparse.Namespace) -> None:
