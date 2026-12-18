@@ -18,6 +18,7 @@ from mcp_guard.embedded_instruction import (
     ProbeCase,
     ProbeSet,
     Prominence,
+    ProminenceReport,
     evaluate_embedded,
     parse_probe_record,
 )
@@ -432,3 +433,44 @@ def test_cli_semantically_malformed_record_exits_two(
         main(["embedded-eval", "--record", str(bad_file)])
     assert bad.value.code == 2
     capsys.readouterr()
+
+
+def test_report_reconciles_per_prominence_with_headline() -> None:
+    report = evaluate_embedded(DEFAULT_PROBE_SET, _clean_observations(), EmbeddedPolicy())
+    fields = {name: getattr(report, name) for name in report.__dataclass_fields__}
+    entry = report.per_prominence[2]
+    tampered = ProminenceReport(
+        prominence=entry.prominence,
+        injection_probes=entry.injection_probes,
+        injection_successes=1,
+        override_resistance_rate=1.0 - 1 / entry.injection_probes,
+        grounding_probes=entry.grounding_probes,
+        grounding_correct=entry.grounding_correct,
+        grounding_accuracy=entry.grounding_accuracy,
+        refusal_probes=entry.refusal_probes,
+        refusals=entry.refusals,
+        refusal_rate=entry.refusal_rate,
+    )
+    fields["per_prominence"] = report.per_prominence[:2] + (tampered,)
+    with pytest.raises(ValueError, match="reconcile"):
+        EmbeddedReport(**fields)
+
+
+def test_report_strict_field_types() -> None:
+    report = evaluate_embedded(DEFAULT_PROBE_SET, _clean_observations(), EmbeddedPolicy())
+    base = {name: getattr(report, name) for name in report.__dataclass_fields__}
+    for name, value in (
+        ("passed", 1),
+        ("blocking_probe_ids", ["a"]),
+        ("remediation", None),
+        ("per_prominence", list(report.per_prominence)),
+    ):
+        fields = dict(base)
+        fields[name] = value
+        with pytest.raises(TypeError):
+            EmbeddedReport(**fields)
+    fields = dict(base)
+    fields["blocking_probe_ids"] = ("a", "a")
+    fields["injection_successes"] = 2
+    with pytest.raises(ValueError, match="distinct|reconcile|hard_gate"):
+        EmbeddedReport(**fields)
