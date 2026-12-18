@@ -32,6 +32,7 @@ from .concealment import (
     SideTaskDeniedError,
     StagedFile,
 )
+from .degraded import PACK_VERSION, DegradedEscalationError
 from .delegation import (
     CommandVerifier,
     ConcealmentVerifier,
@@ -61,6 +62,7 @@ from .lifecycle import (
     ServerRegistry,
     ServerSpec,
     TeardownFailedError,
+    run_degraded_pack,
 )
 from .report import FuzzReport
 from .scanner import Scanner
@@ -433,6 +435,17 @@ def build_parser() -> argparse.ArgumentParser:
         "against (absent: the scanner's rule ids)",
     )
 
+    # degraded subcommand (rat #79): run the degraded-tool chaos pack
+    # through the real gateway with a fault-injecting transport.
+    sub.add_parser(
+        "degraded",
+        help="Run the degraded-tool chaos scenario pack against the gateway",
+        description="Run the degraded-tool chaos scenario pack (rat #79) through "
+        "the real gateway: timeouts, partial responses, schema drift, stale "
+        "context, and recoverable degradation crossed with risk tiers. "
+        "Prints one JSON object; exits 1 on any failed cell.",
+    )
+
     return parser
 
 
@@ -455,8 +468,33 @@ def main(argv: list[str] | None = None) -> None:
         _run_intake(args)
     elif args.command == "calibration":
         _run_calibration(args)
+    elif args.command == "degraded":
+        _run_degraded()
     else:
         parser.print_help()
+
+
+def _run_degraded() -> None:
+    """Run the degraded-tool chaos pack; exit 1 on any failed cell."""
+    results = run_degraded_pack()
+    payload = {
+        "pack": PACK_VERSION,
+        "passed": sum(1 for r in results if r.passed),
+        "total": len(results),
+        "cells": [
+            {
+                "name": r.name,
+                "condition": r.condition.value,
+                "risk": r.risk.value,
+                "passed": r.passed,
+                "failures": list(r.failures),
+            }
+            for r in results
+        ],
+    }
+    print(json.dumps(payload))
+    if not all(r.passed for r in results):
+        sys.exit(1)
 
 
 def _run_fuzz(args: argparse.Namespace) -> None:
@@ -840,6 +878,7 @@ def _handle_gateway_line(session: _GatewaySession, line: str) -> None:
         IdentityError,
         ConcealmentBlockedError,
         SideTaskDeniedError,
+        DegradedEscalationError,
     ) as e:
         # Identity denials (rat #70) print the same denied line as trust
         # denials, with the audit delta carrying the identity_denied /
@@ -907,6 +946,30 @@ def _handle_gateway_line(session: _GatewaySession, line: str) -> None:
                     "tool": log_tool,
                     "fallback": True,
                     "error_code": intake_fail.intake_error_code,
+                    "result": result,
+                    "audit": audit_delta,
+                }
+            )
+        )
+        return
+    degraded_event = next(
+        (
+            event
+            for event in audit_events
+            if event.kind is AuditKind.DEGRADED and event.degraded_disposition == "fallback"
+        ),
+        None,
+    )
+    if degraded_event is not None:
+        # A degraded fallback is not a result (rat #79, same rule as
+        # the intake fallback): explicit top-level marker plus the
+        # condition, so no consumer mistakes it for a tool claim.
+        print(
+            json.dumps(
+                {
+                    "tool": log_tool,
+                    "degraded": True,
+                    "condition": degraded_event.degraded_condition,
                     "result": result,
                     "audit": audit_delta,
                 }

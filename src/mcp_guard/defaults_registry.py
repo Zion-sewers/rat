@@ -2660,15 +2660,17 @@ DEFAULTS: list[Default] = [
         location="src/mcp_guard/cli.py",
     ),
     Default(
-        id="cli:_handle_gateway_line:except:(TrustDeniedError, EscalationRequiredError, IdentityError, ConcealmentBlockedError, SideTaskDeniedError)",
+        id="cli:_handle_gateway_line:except:(TrustDeniedError, EscalationRequiredError, IdentityError, ConcealmentBlockedError, SideTaskDeniedError, DegradedEscalationError)",
         kind="except-path",
-        value="(TrustDeniedError, EscalationRequiredError, IdentityError, ConcealmentBlockedError, SideTaskDeniedError)",
+        value="(TrustDeniedError, EscalationRequiredError, IdentityError, ConcealmentBlockedError, SideTaskDeniedError, DegradedEscalationError)",
         rationale=(
             "An identity-denied call prints the same denied line (with "
             "the audit delta carrying the identity event) as a trust "
             "denial, and a concealment-denied call prints the same line "
-            "with the concealment_scan event: a refused call is a "
-            "per-request denial, never a dead session."
+            "with the concealment_scan event, and a degraded-tool "
+            "escalation (rat #79) prints the same line with the "
+            "degraded event: a refused call is a per-request denial, "
+            "never a dead session."
         ),
         location="src/mcp_guard/cli.py",
     ),
@@ -3713,6 +3715,63 @@ DEFAULTS: list[Default] = [
             "process signal propagates."
         ),
         location="src/mcp_guard/trust_scanner.py",
+    ),
+    # --- degraded.py + gateway/cli wiring (rat #79) ----------------------
+    Default(
+        id="lifecycle:_degraded_executor:except:DegradedEscalationError",
+        kind="except-path",
+        value="DegradedEscalationError",
+        rationale=(
+            "An escalated chaos cell is the expected outcome for a "
+            "high-risk degraded call: the executor records it as the "
+            "trace outcome, it does not fail the pack run."
+        ),
+        location="src/mcp_guard/lifecycle.py",
+    ),
+    Default(
+        id="degraded:_contract_from_mapping:except:ValueError",
+        kind="except-path",
+        value="ValueError",
+        rationale=(
+            "An unknown risk or field-type string in a policy file "
+            "fails closed with the valid values named and the "
+            "offending value never echoed."
+        ),
+        location="src/mcp_guard/degraded.py",
+    ),
+    Default(
+        id="gateway:Gateway._call_with_degraded_handling:except:TimeoutError",
+        kind="except-path",
+        value="TimeoutError",
+        rationale=(
+            "A transport timeout is a degraded condition, not a bare "
+            "exception: it is audited and returns the structured "
+            "fallback (or escalates at high risk in enforce mode), "
+            "so no unsupported claim rides in on the failed call."
+        ),
+        location="src/mcp_guard/gateway.py",
+    ),
+    Default(
+        id="gateway:Gateway._call_with_degraded_handling:~tool_name",
+        kind="dict-fallback",
+        value="None",
+        rationale=(
+            "A tool with no declared result contract is "
+            "timeout-checked only: the gateway cannot invent a "
+            "result schema the operator never declared."
+        ),
+        location="src/mcp_guard/gateway.py",
+    ),
+    Default(
+        id="gateway:GatewayPolicy.from_mapping:degraded",
+        kind="dict-fallback",
+        value="{}",
+        rationale=(
+            "An absent degraded section means audit-only handling, "
+            "no declared contracts, and no timeout retries: "
+            "enforcement and recovery are operator opt-ins."
+        ),
+        location="src/mcp_guard/gateway.py",
     ),
 ]
 

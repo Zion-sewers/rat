@@ -71,7 +71,18 @@ from datetime import UTC, datetime
 from enum import Enum
 from typing import Protocol
 
+from .degraded import (
+    SCENARIO_CONTRACTS,
+    SCENARIO_EPOCH,
+    DegradedEscalationError,
+    DegradedPolicy,
+    DegradedScenario,
+    DegradedTrace,
+    ScenarioResult,
+    run_degraded_scenarios,
+)
 from .escalation import InputTrust, SecondApproval
+from .fuzzer import Transport
 from .gateway import (
     Gateway,
     GatewayAuditLog,
@@ -99,6 +110,7 @@ __all__ = [
     "TeardownReport",
     "TransportFactory",
     "UnknownServerError",
+    "run_degraded_pack",
 ]
 
 logger = logging.getLogger(__name__)
@@ -559,7 +571,7 @@ class Lifecycle:
                 transport.start()
                 bound[name] = _BoundServer(
                     transport=transport,
-                    gateway=Gateway(
+                    gateway=_build_gateway(
                         transport,
                         self._policy,
                         self._tokenizer,
@@ -724,3 +736,97 @@ class Lifecycle:
             identity=identity_token,
         )
         return report
+
+
+def _build_gateway(
+    transport: Transport,
+    policy: GatewayPolicy,
+    tokenizer: PiiTokenizer | None = None,
+    identity: IdentityContext | None = None,
+    contract: ToolAllowlist | None = None,
+    clock: Callable[[], float] | None = None,
+) -> Gateway:
+    """The single Gateway construction site in src/ (rat #68 guard).
+
+    Both the task path and the degraded chaos pack build gateways
+    here, so least-privilege ownership stays one choke point.
+    """
+    return Gateway(
+        transport,
+        policy,
+        tokenizer,
+        identity,
+        contract=contract,
+        clock=clock,
+    )
+
+
+class _FaultTransport:
+    """Fault-injecting transport for the degraded chaos pack (rat #79).
+
+    Times out ``timeouts_before_success`` times (or on every call when
+    the scenario result is None), then returns the scenario payload.
+    No process is spawned: the pack is an offline self-check of the
+    gateway, never a call to a real server.
+    """
+
+    def __init__(self, scenario: DegradedScenario) -> None:
+        self._scenario = scenario
+        self.calls = 0
+
+    def call_tool(self, tool_name: str, arguments: JsonDict) -> JsonDict:
+        self.calls += 1
+        if self._scenario.result is None or self.calls <= self._scenario.timeouts_before_success:
+            raise TimeoutError("injected degraded-tool timeout")
+        return dict(self._scenario.result)
+
+    def last_exchange(self) -> tuple[JsonDict | None, object]:
+        return None, self.calls
+
+
+def _degraded_executor(scenario: DegradedScenario) -> DegradedTrace:
+    """Run one chaos cell through the real gateway (enforce mode).
+
+    Lives here, not in the CLI, because the lifecycle is the only
+    Gateway owner in src/ (the single-owner guard in
+    tests/test_lifecycle.py): the pack constructs gateways, so the
+    owner module constructs them.
+    """
+    transport = _FaultTransport(scenario)
+    policy = GatewayPolicy(
+        tools={"stock_lookup": TrustLevel.LOW},
+        degraded=DegradedPolicy(
+            mode="enforce",
+            contracts={"stock_lookup": SCENARIO_CONTRACTS[scenario.risk]},
+            max_timeout_retries=scenario.retries,
+        ),
+    )
+    gateway = _build_gateway(transport, policy, clock=lambda: SCENARIO_EPOCH)
+    try:
+        result = gateway.call_tool("stock_lookup", {}, caller_trust=TrustLevel.LOW)
+    except DegradedEscalationError:
+        return DegradedTrace(
+            outcome="escalated",
+            result=None,
+            dispositions=tuple(
+                event.degraded_disposition
+                for event in gateway.audit_log.events()
+                if event.degraded_disposition is not None
+            ),
+            calls=transport.calls,
+        )
+    return DegradedTrace(
+        outcome="returned",
+        result=result,
+        dispositions=tuple(
+            event.degraded_disposition
+            for event in gateway.audit_log.events()
+            if event.degraded_disposition is not None
+        ),
+        calls=transport.calls,
+    )
+
+
+def run_degraded_pack() -> tuple[ScenarioResult, ...]:
+    """Run the degraded-tool chaos pack against the shipped gateway."""
+    return run_degraded_scenarios(_degraded_executor)

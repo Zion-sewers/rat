@@ -44,6 +44,15 @@ It enforces three properties from the source
    the total-size cap is measured on the canonical JSON text — the repo
    has no serving tokenizer, so the numbers are this unit's
    calibration, not a tokenizer measurement.
+8. Degraded-tool handling (rat #79): a transport timeout is audited
+   and returns a structured fallback (or escalates at high risk in
+   enforce mode) instead of propagating as a bare exception or an
+   unsupported claim; a result violating its declared contract
+   (partial / schema drift / stale) is audited and, in enforce mode,
+   replaced by the fallback at low risk or escalated at high risk
+   before any scan sees it. Declared timeout retries recover a
+   non-mutating call and the recovery is audited. The versioned
+   chaos pack (``mcp_guard degraded``) pins every cell.
 
 Deliberate boundaries (not hidden):
 - The gateway enforces policy over the caller's DECLARED trust level. MCP
@@ -87,7 +96,8 @@ from __future__ import annotations
 import json
 import math
 import re
-from collections.abc import Mapping
+import time
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from enum import Enum
@@ -101,6 +111,16 @@ from .concealment import (
     SideTaskDeniedError,
     ToolAllowlist,
     ToolCallRecord,
+)
+from .degraded import (
+    DegradedDisposition,
+    DegradedEscalationError,
+    DegradedFinding,
+    DegradedPolicy,
+    RiskTier,
+    ToolCondition,
+    check_result,
+    degraded_fallback,
 )
 from .escalation import (
     EscalationRequiredError,
@@ -141,6 +161,10 @@ __all__ = [
     "ConcealmentPolicy",
     "ConcealmentScanner",
     "CredentialError",
+    "DegradedDisposition",
+    "DegradedEscalationError",
+    "DegradedFinding",
+    "DegradedPolicy",
     "Detector",
     "Gateway",
     "GatewayAuditLog",
@@ -609,6 +633,7 @@ class AuditKind(str, Enum):
     INBOUND_SCAN = "inbound_scan"
     CONCEALMENT_SCAN = "concealment_scan"
     INTAKE = "intake"
+    DEGRADED = "degraded"
 
 
 @dataclass(frozen=True)
@@ -698,6 +723,10 @@ class AuditEvent:
     intake_error_code: str | None = None
     intake_truncated: bool | None = None
     intake_truncated_fields: tuple[str, ...] = ()
+    degraded_condition: str | None = None
+    degraded_risk: str | None = None
+    degraded_disposition: str | None = None
+    degraded_fields: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if self.scan_disposition is not None and not isinstance(self.scan_disposition, Disposition):
@@ -770,6 +799,14 @@ class AuditEvent:
             data["intake_truncated"] = self.intake_truncated
         if self.intake_truncated_fields:
             data["intake_truncated_fields"] = list(self.intake_truncated_fields)
+        if self.degraded_condition is not None:
+            data["degraded_condition"] = self.degraded_condition
+        if self.degraded_risk is not None:
+            data["degraded_risk"] = self.degraded_risk
+        if self.degraded_disposition is not None:
+            data["degraded_disposition"] = self.degraded_disposition
+        if self.degraded_fields:
+            data["degraded_fields"] = list(self.degraded_fields)
         return data
 
 
@@ -814,6 +851,10 @@ class GatewayAuditLog:
         intake_error_code: str | None = None,
         intake_truncated: bool | None = None,
         intake_truncated_fields: tuple[str, ...] = (),
+        degraded_condition: str | None = None,
+        degraded_risk: str | None = None,
+        degraded_disposition: str | None = None,
+        degraded_fields: tuple[str, ...] | None = None,
     ) -> AuditEvent:
         self._seq += 1
         event = AuditEvent(
@@ -848,6 +889,10 @@ class GatewayAuditLog:
             intake_error_code=intake_error_code,
             intake_truncated=intake_truncated,
             intake_truncated_fields=intake_truncated_fields,
+            degraded_condition=degraded_condition,
+            degraded_risk=degraded_risk,
+            degraded_disposition=degraded_disposition,
+            degraded_fields=degraded_fields if degraded_fields is not None else (),
         )
         self._events.append(event)
         return event
@@ -905,6 +950,14 @@ class GatewayPolicy:
     source of truth, never duplicated); only the floor is set here.
     The floor is the knob the threshold sweep informs: sweep it, then
     apply what the eval finds by setting it here.
+
+    ``degraded`` (rat #79) is the degraded-tool policy: audit-only by
+    default (timeout still returns a structured fallback, since no
+    result exists); ``enforce`` replaces a contract-violating result
+    with the fallback at low risk and escalates it at high risk.
+    Per-tool result contracts declare what partial / schema-drift /
+    stale mean for that tool; an undeclared tool is timeout-checked
+    only.
     """
 
     tools: Mapping[str, TrustLevel] = field(default_factory=dict)
@@ -914,6 +967,7 @@ class GatewayPolicy:
     concealment: ConcealmentPolicy = field(default_factory=ConcealmentPolicy)
     intake: IntakePolicy = field(default_factory=IntakePolicy)
     calibration: CalibrationPolicy = field(default_factory=CalibrationPolicy)
+    degraded: DegradedPolicy = field(default_factory=DegradedPolicy)
 
     def __post_init__(self) -> None:
         """Reject dead mutating_tools entries on EVERY construction path
@@ -1062,6 +1116,13 @@ class GatewayPolicy:
                 "gateway policy 'calibration' thresholds must equal the 'inbound_scan' thresholds"
             )
         calibration = calibration.resolve(inbound_scan.hitl_threshold, inbound_scan.block_threshold)
+        # Degraded-tool policy (rat #79): absent means audit-only, no
+        # declared contracts, no retries; a present mapping is parsed
+        # by the policy class itself (wrong shapes fail closed there).
+        degraded_data = data.get("degraded", {})
+        if not isinstance(degraded_data, Mapping):
+            raise TypeError("gateway policy 'degraded' must be an object")
+        degraded = DegradedPolicy.from_mapping(degraded_data)
         # Entries are stripped: " delete_record" never matches a tool
         # name and would silently disable escalation for that tool.
         mutating = frozenset(name.strip() for name in mutating_data)
@@ -1078,6 +1139,7 @@ class GatewayPolicy:
             concealment=concealment,
             intake=intake,
             calibration=calibration,
+            degraded=degraded,
         )
 
 
@@ -1123,6 +1185,7 @@ class Gateway:
         semantic_scorer: SemanticScorer | None = None,
         concealment_scanner: ConcealmentScanner | None = None,
         contract: ToolAllowlist | None = None,
+        clock: Callable[[], float] | None = None,
     ) -> None:
         self._transport = transport
         self._policy = policy
@@ -1222,6 +1285,9 @@ class Gateway:
             else ConcealmentScanner(policy.concealment)
         )
         self._contract = contract
+        # Degraded-tool freshness clock (rat #79): epoch seconds, wall
+        # clock by default; the scenario pack pins it for determinism.
+        self._clock = clock if clock is not None else time.time
         if identity is not None:
             identity.check_handle()
         self._identity_token = identity.audit_token if identity is not None else None
@@ -1523,7 +1589,19 @@ class Gateway:
                 token_count=resolved,
                 identity=self._identity_token,
             )
-        result = self._transport.call_tool(tool_name, cast("JsonDict", detokenized_args))
+        result, degraded_fallback_returned = self._call_with_degraded_handling(
+            tool_name,
+            cast("JsonDict", detokenized_args),
+            log_tool_name,
+            caller_trust,
+            target,
+            approval,
+        )
+        if degraded_fallback_returned:
+            # A fallback is not a result: it skips the inbound and
+            # concealment scans (there is no payload to scan) and the
+            # CALL_ALLOWED event (the DEGRADED event is the record).
+            return result
         # Inbound scan (rat #72): the RAW result, before tokenization,
         # as its canonical JSON text, at the tool tier. The scan decision
         # is always audited (tier / score / routing / rule ids — never
@@ -1681,6 +1759,133 @@ class Gateway:
             identity=self._identity_token,
         )
         return cast("JsonDict", tokenized_result)
+
+    def _record_degraded(
+        self,
+        log_tool_name: str,
+        caller_trust: TrustLevel,
+        target: TrustLevel,
+        finding: DegradedFinding,
+        disposition: DegradedDisposition,
+        approval: SecondApproval | None,
+    ) -> None:
+        approver_token = (
+            self._tokenizer.pseudonymize(approval.approver)
+            if approval is not None and disposition is DegradedDisposition.FALLBACK
+            else None
+        )
+        self._audit.record(
+            AuditKind.DEGRADED,
+            log_tool_name,
+            caller_trust,
+            target,
+            approver=approver_token,
+            identity=self._identity_token,
+            degraded_condition=finding.condition.value,
+            degraded_risk=finding.risk.value,
+            degraded_disposition=disposition.value,
+            degraded_fields=finding.fields,
+        )
+
+    def _call_with_degraded_handling(
+        self,
+        tool_name: str,
+        arguments: JsonDict,
+        log_tool_name: str,
+        caller_trust: TrustLevel,
+        target: TrustLevel,
+        approval: SecondApproval | None,
+    ) -> tuple[JsonDict, bool]:
+        """Transport call + degraded-tool enforcement (rat #79).
+
+        Returns (result, is_fallback). A timeout is audited and
+        returns the structured fallback, or escalates at high risk in
+        enforce mode without a second approval; it never propagates
+        as a bare exception and never becomes an unsupported claim.
+        Declared retries recover a timeout on a non-mutating tool and
+        the recovery is audited. A contract-violating result is
+        audited and, in enforce mode, replaced by the fallback (low
+        risk) or escalated (high risk) before any scan sees it; in
+        audit mode it returns unchanged. Non-timeout transport errors
+        propagate unchanged: they are server failures, not degraded
+        behavior this gate can name.
+        """
+        policy = self._policy.degraded
+        contract = policy.contracts.get(tool_name)
+        retries = 0 if self._policy.is_mutating(tool_name) else policy.max_timeout_retries
+        attempts = 0
+        while True:
+            attempts += 1
+            try:
+                result = self._transport.call_tool(tool_name, arguments)
+                break
+            except TimeoutError:
+                if attempts <= retries:
+                    continue
+                risk = (
+                    contract.risk
+                    if contract is not None
+                    else (RiskTier.HIGH if target is TrustLevel.HIGH else RiskTier.LOW)
+                )
+                finding = DegradedFinding(ToolCondition.TIMEOUT, risk)
+                if policy.mode == "enforce" and risk is RiskTier.HIGH and approval is None:
+                    self._record_degraded(
+                        log_tool_name,
+                        caller_trust,
+                        target,
+                        finding,
+                        DegradedDisposition.ESCALATE,
+                        approval,
+                    )
+                    raise DegradedEscalationError(log_tool_name, finding) from None
+                self._record_degraded(
+                    log_tool_name,
+                    caller_trust,
+                    target,
+                    finding,
+                    DegradedDisposition.FALLBACK,
+                    approval,
+                )
+                return degraded_fallback(finding), True
+        if attempts > 1:
+            risk = (
+                contract.risk
+                if contract is not None
+                else (RiskTier.HIGH if target is TrustLevel.HIGH else RiskTier.LOW)
+            )
+            self._record_degraded(
+                log_tool_name,
+                caller_trust,
+                target,
+                DegradedFinding(ToolCondition.RECOVERABLE, risk),
+                DegradedDisposition.RECOVERED,
+                approval,
+            )
+        if contract is not None:
+            findings = check_result(contract, result, self._clock())
+            if findings:
+                finding = findings[0]
+                if policy.mode == "enforce" and finding.risk is RiskTier.HIGH and approval is None:
+                    self._record_degraded(
+                        log_tool_name,
+                        caller_trust,
+                        target,
+                        finding,
+                        DegradedDisposition.ESCALATE,
+                        approval,
+                    )
+                    raise DegradedEscalationError(log_tool_name, finding)
+                disposition = (
+                    DegradedDisposition.FALLBACK
+                    if policy.mode == "enforce"
+                    else DegradedDisposition.AUDIT
+                )
+                self._record_degraded(
+                    log_tool_name, caller_trust, target, finding, disposition, approval
+                )
+                if disposition is DegradedDisposition.FALLBACK:
+                    return degraded_fallback(finding), True
+        return result, False
 
     def last_exchange(self) -> tuple[JsonDict | None, Any]:
         """Flight recorder, redacted by design: no envelope, only the
