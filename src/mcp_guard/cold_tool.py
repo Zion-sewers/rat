@@ -604,8 +604,10 @@ def triage(record: TriageInput, config: TriageConfig | None = None) -> TriageDec
         )
     drill = record.drill_audit
     traffic = record.traffic_audit
-    assert drill is not None and traffic is not None  # established by _audit_problems
-    assert cold.activation_rate is not None  # established by ColdState.COLD
+    if drill is None or traffic is None or cold.activation_rate is None:
+        # Unreachable: _audit_problems and ColdState.COLD establish all
+        # three. A plain raise, not assert, so the guard holds under -O.
+        raise RuntimeError("cold triage reached scoring without both audits")
     readiness = readiness_score(cold.activation_rate, drill, traffic, cfg)
 
     failures: list[ReasonCode] = []
