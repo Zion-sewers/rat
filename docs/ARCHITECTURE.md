@@ -505,11 +505,19 @@ sessions (`PiiTokenizer.clear`).
 `GatewayAuditLog` records the fact of access, never the data. Event kinds
 are `call_allowed`, `call_denied`, `escalation_required`,
 `escalation_approved`, `pii_tokenized`, `token_resolved`,
-`identity_denied`, `identity_expired`, `credential_refused`, `intake`;
+`identity_denied`, `identity_expired`, `credential_refused`, `intake`,
+`inbound_scan`, `concealment_scan`, `safety_canary`;
 an `intake` event is recorded on every call that reaches intake (outcome
 ok/fail + policy tag + error code + truncation flags — never values,
 never metadata values), so the normalization outcome is logged on every
-request. Each
+request. A `safety_canary` event (rat #78) is recorded on every sampled
+runtime canary probe and on every call halted by a latched pause: probe
+id, family, slice, outcome, response, catalog version, and slice
+success rate — never the probe payload. The gateway policy file's
+`safety_canary` section sets the mode (`audit` default, `enforce`,
+`off`), the sampling rate (`sample_every`, default 100), and per-slice
+floor overrides; the tier-one slice (HIGH-trust mutating, floor zero)
+cannot be weakened from the policy file. Each
 event carries the tool name, caller and target trust levels, token kinds and
 counts, and the JSON-RPC request id, plus the one-way `identity` audit token
 on an identity-bound gateway (rat #70). Values never appear in any event,

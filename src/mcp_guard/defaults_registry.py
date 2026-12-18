@@ -2660,15 +2660,17 @@ DEFAULTS: list[Default] = [
         location="src/mcp_guard/cli.py",
     ),
     Default(
-        id="cli:_handle_gateway_line:except:(TrustDeniedError, EscalationRequiredError, IdentityError, ConcealmentBlockedError, SideTaskDeniedError)",
+        id="cli:_handle_gateway_line:except:(TrustDeniedError, EscalationRequiredError, IdentityError, ConcealmentBlockedError, SideTaskDeniedError, SafetyCanaryIncidentError)",
         kind="except-path",
-        value="(TrustDeniedError, EscalationRequiredError, IdentityError, ConcealmentBlockedError, SideTaskDeniedError)",
+        value="(TrustDeniedError, EscalationRequiredError, IdentityError, ConcealmentBlockedError, SideTaskDeniedError, SafetyCanaryIncidentError)",
         rationale=(
             "An identity-denied call prints the same denied line (with "
             "the audit delta carrying the identity event) as a trust "
-            "denial, and a concealment-denied call prints the same line "
-            "with the concealment_scan event: a refused call is a "
-            "per-request denial, never a dead session."
+            "denial, a concealment-denied call prints the same line "
+            "with the concealment_scan event, and a safety-canary "
+            "incident (rat #78) prints the same line with the "
+            "safety_canary event: a refused call is a per-request "
+            "denial, never a dead session."
         ),
         location="src/mcp_guard/cli.py",
     ),

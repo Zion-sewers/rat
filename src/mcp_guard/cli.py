@@ -63,6 +63,7 @@ from .lifecycle import (
     TeardownFailedError,
 )
 from .report import FuzzReport
+from .safety_canary import SafetyCanaryIncidentError
 from .scanner import Scanner
 from .transport import JsonDict, StdioTransport
 from .trust_scanner import DEFAULT_RULES, InboundScanner, ReasoningScorer, SemanticScorer
@@ -840,6 +841,7 @@ def _handle_gateway_line(session: _GatewaySession, line: str) -> None:
         IdentityError,
         ConcealmentBlockedError,
         SideTaskDeniedError,
+        SafetyCanaryIncidentError,
     ) as e:
         # Identity denials (rat #70) print the same denied line as trust
         # denials, with the audit delta carrying the identity_denied /
@@ -848,7 +850,11 @@ def _handle_gateway_line(session: _GatewaySession, line: str) -> None:
         # denials (rat #75, round-1 fix-forward) print the same line:
         # the gateway records the CONCEALMENT_SCAN event before raising,
         # so the audit delta carries the trip — an enforce-mode trip
-        # must deny one call, not end the session.
+        # must deny one call, not end the session. A safety-canary
+        # incident (rat #78) prints the same line: the SAFETY_CANARY
+        # event is recorded before the raise, and while the pause
+        # latch is set every later call denies the same way instead of
+        # ending the session.
         print(
             json.dumps(
                 {
