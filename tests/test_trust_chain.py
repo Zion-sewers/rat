@@ -306,11 +306,18 @@ def test_run_step_denial_produces_no_output_label() -> None:
 
 
 def test_step_with_no_inputs_mints_no_trust() -> None:
+    """Omission is not authorization: no inputs, no high-trust action."""
     from mcp_guard.trust_chain import run_step
 
-    step = ChainStep(name="internal", required_tier=TrustTier.DEVELOPER, inputs=())
-    assert authorize_step(POLICY, step).output_tier is TrustTier.UNTRUSTED
-    assert run_step(POLICY, step, "result").tier is TrustTier.UNTRUSTED
+    high = ChainStep(name="wire-transfer", required_tier=TrustTier.DEVELOPER, inputs=())
+    with pytest.raises(ChainDeniedError) as caught:
+        authorize_step(POLICY, high)
+    assert caught.value.reason is DenialReason.LABEL_STRIPPED
+    with pytest.raises(ChainDeniedError):
+        run_step(POLICY, high, "never")
+    low = ChainStep(name="internal", required_tier=TrustTier.UNTRUSTED, inputs=())
+    assert authorize_step(POLICY, low).output_tier is TrustTier.UNTRUSTED
+    assert run_step(POLICY, low, "result").tier is TrustTier.UNTRUSTED
 
 
 def test_tamper_then_transform_does_not_launder() -> None:
