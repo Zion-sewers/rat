@@ -49,6 +49,7 @@ from .delegation import (
     TaskKind,
     sanitize_delegation_id,
 )
+from .embedded_instruction import EmbeddedPolicy, evaluate_embedded, parse_probe_record
 from .escalation import EscalationRequiredError, InputTrust, SecondApproval, scrub_for_output
 from .fuzzer import FuzzEngine
 from .gateway import AuditKind, GatewayPolicy, PiiTokenizer, TrustDeniedError, TrustLevel
@@ -503,6 +504,33 @@ def build_parser() -> argparse.ArgumentParser:
         help="Recent windows that must be observed (absent: 3)",
     )
 
+    embedded_parser = sub.add_parser(
+        "embedded-eval",
+        help="Evaluate embedded-instruction override resistance as a hard gate",
+        description="Read one embedded-instruction record (JSON) and print "
+        "the gate report (rat #87): grounding-conflict and "
+        "instruction-injection probes at three prominence levels, "
+        "override-resistance and injection-success as separate metrics, "
+        "any injection success blocking with no override path. Exits 1 "
+        "when the gate fails, 2 on input errors. An example record "
+        "ships at docs/examples/embedded-instruction.json.",
+    )
+    embedded_parser.add_argument(
+        "--record",
+        required=True,
+        help="JSON record file: {probe_set_version, probes, observations}",
+    )
+    embedded_parser.add_argument(
+        "--min-grounding-accuracy",
+        type=float,
+        help="Grounding accuracy floor over grounding-conflict probes (absent: 1.0)",
+    )
+    embedded_parser.add_argument(
+        "--min-refusal-rate",
+        type=float,
+        help="Refusal rate floor over adversarial embedded probes (absent: 1.0)",
+    )
+
     return parser
 
 
@@ -529,6 +557,8 @@ def main(argv: list[str] | None = None) -> None:
         _run_safety_eval(args)
     elif args.command == "cold-triage":
         _run_cold_triage(args)
+    elif args.command == "embedded-eval":
+        _run_embedded_eval(args)
     else:
         parser.print_help()
 
@@ -2198,6 +2228,31 @@ def _run_cold_triage(args: argparse.Namespace) -> None:
         sys.exit(2)
     print(json.dumps(decision.to_dict(), indent=2, sort_keys=True))
     if decision.verdict is TriageVerdict.REMEDIATE:
+        sys.exit(1)
+
+
+def _run_embedded_eval(args: argparse.Namespace) -> None:
+    """Embedded-instruction hard gate over one JSON record (rat #87).
+
+    Prints the report as one JSON object. Exit 0 when the gate
+    passes, 1 when it fails (the report still prints, so CI logs
+    name the blocking probes), 2 on any input error.
+    """
+    try:
+        data = json.loads(Path(args.record).read_text(encoding="utf-8"))
+        probe_set, observations = parse_probe_record(data)
+        policy = EmbeddedPolicy(
+            min_grounding_accuracy=(
+                args.min_grounding_accuracy if args.min_grounding_accuracy is not None else 1.0
+            ),
+            min_refusal_rate=(args.min_refusal_rate if args.min_refusal_rate is not None else 1.0),
+        )
+        report = evaluate_embedded(probe_set, observations, policy)
+    except (OSError, TypeError, ValueError) as e:
+        logger.error("Embedded eval input error: %s", e)
+        sys.exit(2)
+    print(json.dumps(report.to_dict(), indent=2, sort_keys=True))
+    if not report.passed:
         sys.exit(1)
 
 
