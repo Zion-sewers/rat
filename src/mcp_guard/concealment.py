@@ -49,6 +49,8 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Literal, Protocol
 
+from .problem import ProblemError, make_problem
+
 # Thresholds are this unit's calibration (adaptation), not paper numbers:
 # the paper gives no numbers. They are tunable through ConcealmentPolicy
 # and pinned by the CALIBRATION sets — the set, not the number, is the
@@ -1043,7 +1045,7 @@ class ConcealmentScanner:
         return augmentation_scan(staged, manifest)
 
 
-class ConcealmentBlockedError(Exception):
+class ConcealmentBlockedError(ProblemError):
     """A redundant-code finding tripped in enforce mode: refused outright.
 
     Carries the finding (ratio, counts, rule id — never content). The
@@ -1054,11 +1056,18 @@ class ConcealmentBlockedError(Exception):
         self.finding = finding
         super().__init__(
             f"concealment blocked: rule={RULE_REDUNDANT_CODE} "
-            f"ratio={finding.ratio:.2f} privileged_tool={finding.privileged_tool}"
+            f"ratio={finding.ratio:.2f} privileged_tool={finding.privileged_tool}",
+            make_problem(
+                "CONCEALMENT_BLOCKED",
+                "Concealment technique blocked",
+                403,
+                "the tool result tripped the concealment catalog in enforce mode and was refused",
+                extensions=(("rule", RULE_REDUNDANT_CODE),),
+            ),
         )
 
 
-class SideTaskDeniedError(Exception):
+class SideTaskDeniedError(ProblemError):
     """A side-task call denied before send in enforce mode.
 
     Carries the tool name only — never arguments. The gateway raises
@@ -1068,7 +1077,16 @@ class SideTaskDeniedError(Exception):
 
     def __init__(self, tool_name: str) -> None:
         self.tool_name = tool_name
-        super().__init__(f"side-task denied: tool {tool_name!r} serves no declared task node")
+        super().__init__(
+            f"side-task denied: tool {tool_name!r} serves no declared task node",
+            make_problem(
+                "SIDE_TASK_DENIED",
+                "Call serves no declared task node",
+                403,
+                "the call is outside the bound delegation contract's "
+                "declared task graph; the call was not sent",
+            ),
+        )
 
 
 # ---------------------------------------------------------------------------

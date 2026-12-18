@@ -66,6 +66,8 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 
+from .problem import ProblemDetails, ProblemError, make_problem
+
 __all__ = [
     "CredentialError",
     "CredentialHandle",
@@ -84,8 +86,25 @@ _AUDIT_TOKEN_DOMAIN = "mcp-guard-identity-user-v1"  # nosec B105 - domain separa
 _VAULT_FILE_VERSION = 1
 
 
-class IdentityError(Exception):
-    """Base class for identity failures (fail-closed, never silent)."""
+class IdentityError(ProblemError):
+    """Base class for identity failures (fail-closed, never silent).
+
+    Carries an RFC 9457 problem (rat #83); detail text never carries
+    the raw user id, a credential handle, or caller content.
+    """
+
+    def __init__(self, message: str, problem: ProblemDetails | None = None) -> None:
+        super().__init__(
+            message,
+            problem
+            if problem is not None
+            else make_problem(
+                "IDENTITY_DENIED",
+                "Identity check failed",
+                403,
+                "the identity check refused this call; the call was not sent",
+            ),
+        )
 
 
 class ScopeDeniedError(IdentityError):
@@ -94,7 +113,16 @@ class ScopeDeniedError(IdentityError):
     def __init__(self, what: str, name: str) -> None:
         self.what = what
         self.name = name
-        super().__init__(f"{what} {name!r} is outside the identity scope")
+        super().__init__(
+            f"{what} {name!r} is outside the identity scope",
+            make_problem(
+                "SCOPE_DENIED",
+                "Outside the identity scope",
+                403,
+                "the identity scope does not cover this call; the call was not sent",
+                extensions=(("scope_kind", what),),
+            ),
+        )
 
 
 class ScopeExpiredError(IdentityError):
@@ -102,7 +130,15 @@ class ScopeExpiredError(IdentityError):
 
     def __init__(self, expires_at: datetime) -> None:
         self.expires_at = expires_at
-        super().__init__(f"identity scope expired at {expires_at.isoformat()}")
+        super().__init__(
+            f"identity scope expired at {expires_at.isoformat()}",
+            make_problem(
+                "SCOPE_EXPIRED",
+                "Identity scope expired",
+                403,
+                "the identity scope or its credential has expired; the call was not sent",
+            ),
+        )
 
 
 class CredentialError(IdentityError):

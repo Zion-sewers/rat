@@ -80,6 +80,8 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import TYPE_CHECKING
 
+from .problem import ProblemError, make_problem
+
 if TYPE_CHECKING:
     from .gateway import PiiTokenizer
 
@@ -188,7 +190,7 @@ def evaluate_rule_of_two(
     )
 
 
-class EscalationRequiredError(Exception):
+class EscalationRequiredError(ProblemError):
     """An escalated call was attempted without a second approval.
 
     Carries the tool name and the fired reasons only — never arguments
@@ -203,7 +205,18 @@ class EscalationRequiredError(Exception):
         super().__init__(
             f"escalation required: '{tool_name}' needs a second approval "
             f"({'; '.join(escalation.reasons)}); attach "
-            '{"approval": {"approver": <name>, "reason": <why>}} to the request'
+            '{"approval": {"approver": <name>, "reason": <why>}} to the request',
+            make_problem(
+                "ESCALATION_REQUIRED",
+                "Second approval required",
+                403,
+                "a sensitive mutating call on untrusted input needs a "
+                "second approval; the call was not sent",
+                extensions=(
+                    ("reasons", ",".join(escalation.reasons)),
+                    ("tool", tool_name),
+                ),
+            ),
         )
 
 

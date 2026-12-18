@@ -194,7 +194,16 @@ def test_structured_fallback_shape() -> None:
             "status": "fallback",
             "error_code": "INTAKE_INVALID_TOOL",
             "policy_tag": "intake-v1",
-        }
+        },
+        # rat #83: the same refusal as an RFC 9457 problem object.
+        "problem": {
+            "type": "urn:mcp-guard:problem:intake-invalid-tool",
+            "title": "Intake schema check failed",
+            "status": 400,
+            "detail": "the request failed the intake schema gate; the call was not sent",
+            "code": "INTAKE_INVALID_TOOL",
+            "policy_tag": "intake-v1",
+        },
     }
 
 
@@ -223,13 +232,14 @@ def test_policy_validation_fails_closed() -> None:
 def test_malformed_call_returns_fallback_and_never_sends() -> None:
     gateway, transport = _gateway()
     result = gateway.call_tool("   ", {"path": "notes.txt"})
-    assert result == {
-        "mcp_guard_intake": {
-            "status": "fallback",
-            "error_code": "INTAKE_INVALID_TOOL",
-            "policy_tag": "intake-v1",
-        }
+    assert result["mcp_guard_intake"] == {
+        "status": "fallback",
+        "error_code": "INTAKE_INVALID_TOOL",
+        "policy_tag": "intake-v1",
     }
+    # rat #83: the fallback also carries its RFC 9457 problem object.
+    assert result["problem"]["code"] == "INTAKE_INVALID_TOOL"
+    assert result["problem"]["status"] == 400
     assert transport.calls == []
     events = _intake_events(gateway)
     assert len(events) == 1

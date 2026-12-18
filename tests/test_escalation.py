@@ -160,7 +160,12 @@ def test_escalated_call_with_approval_sends_and_audits_approver() -> None:
     transport = FakeTransport()
     gateway = Gateway(transport, _policy())
     result = gateway.call_tool(
-        "delete_record", {"id": "7"}, TrustLevel.HIGH, InputTrust.UNTRUSTED, APPROVAL
+        "delete_record",
+        {"id": "7"},
+        TrustLevel.HIGH,
+        InputTrust.UNTRUSTED,
+        APPROVAL,
+        idempotency_key="esc-approved-1",
     )
     assert transport.calls == [{"tool": "delete_record", "arguments": {"id": "7"}}]
     assert result == {"content": [{"type": "text", "text": "ok"}]}
@@ -198,7 +203,14 @@ def test_approver_pii_is_tokenized_before_it_reaches_the_audit_log() -> None:
     transport = FakeTransport()
     gateway = Gateway(transport, _policy())
     approval = SecondApproval(approver=EMAIL, reason="verified ticket #12")
-    gateway.call_tool("delete_record", {"id": "7"}, TrustLevel.HIGH, InputTrust.UNTRUSTED, approval)
+    gateway.call_tool(
+        "delete_record",
+        {"id": "7"},
+        TrustLevel.HIGH,
+        InputTrust.UNTRUSTED,
+        approval,
+        idempotency_key="esc-approver-pii-1",
+    )
     approved = [e for e in gateway.audit_log.events() if e.kind is AuditKind.ESCALATION_APPROVED]
     assert len(approved) == 1
     assert approved[0].approver == "[APPROVER_1]"
@@ -241,7 +253,13 @@ def test_sensitive_non_mutating_call_needs_no_approval() -> None:
 def test_sensitive_mutating_call_on_trusted_input_needs_no_approval() -> None:
     transport = FakeTransport()
     gateway = Gateway(transport, _policy())
-    gateway.call_tool("delete_record", {"id": "7"}, TrustLevel.HIGH, InputTrust.TRUSTED)
+    gateway.call_tool(
+        "delete_record",
+        {"id": "7"},
+        TrustLevel.HIGH,
+        InputTrust.TRUSTED,
+        idempotency_key="esc-trusted-1",
+    )
     assert len(transport.calls) == 1
 
 
@@ -651,7 +669,14 @@ def test_lifecycle_threads_escalation_to_gateway() -> None:
         lifecycle.call_tool("t1", "s1", "delete_record", {"id": "7"}, TrustLevel.HIGH)
     assert created[0].calls == []
     lifecycle.call_tool(
-        "t1", "s1", "delete_record", {"id": "7"}, TrustLevel.HIGH, InputTrust.UNTRUSTED, APPROVAL
+        "t1",
+        "s1",
+        "delete_record",
+        {"id": "7"},
+        TrustLevel.HIGH,
+        InputTrust.UNTRUSTED,
+        APPROVAL,
+        idempotency_key="esc-lifecycle-1",
     )
     assert len(created[0].calls) == 1
     lifecycle.end_task("t1")
@@ -963,6 +988,7 @@ def test_cli_gateway_rule_of_two_end_to_end(tmp_path: Path) -> None:
                     "arguments": {"id": "7"},
                     "caller_trust": "high",
                     "approval": {"approver": "dana", "reason": "verified ticket"},
+                    "idempotency_key": "cli-delete-approved-1",
                 }
             ),
             # Bad input_trust: error line, session lives.
@@ -991,6 +1017,7 @@ def test_cli_gateway_rule_of_two_end_to_end(tmp_path: Path) -> None:
                     "arguments": {"id": "7"},
                     "caller_trust": "high",
                     "input_trust": "trusted",
+                    "idempotency_key": "cli-delete-trusted-1",
                 }
             ),
         ]
@@ -1086,6 +1113,7 @@ def test_cli_gateway_pii_tool_name_never_reaches_stdout(tmp_path: Path) -> None:
                     "arguments": {"id": "7"},
                     "caller_trust": "high",
                     "approval": {"approver": "dana", "reason": "verified ticket"},
+                    "idempotency_key": "cli-pii-delete-1",
                 }
             ),
             # LOW caller on the HIGH tool: trust-denied line.
