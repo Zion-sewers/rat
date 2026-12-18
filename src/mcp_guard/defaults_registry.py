@@ -3714,6 +3714,52 @@ DEFAULTS: list[Default] = [
         ),
         location="src/mcp_guard/trust_scanner.py",
     ),
+    # --- choke_points.py / transport.py: write choke points (rat #80) ---
+    Default(
+        id="choke_points:audit_write_sites:param:inventory",
+        kind="param-default",
+        value="INVENTORIED_WRITE_SITES",
+        rationale=(
+            "The audit compares against the pinned inventory by default; "
+            "tests pass an explicit empty inventory to prove the scan "
+            "itself, never to weaken the shipped comparison."
+        ),
+        location="src/mcp_guard/choke_points.py",
+    ),
+    Default(
+        id="choke_points:visit:param:module",
+        kind="param-default",
+        value="path.name",
+        rationale=(
+            "Binds the loop variable into the recursive visitor so each "
+            "file's write sites are attributed to that file, not to "
+            "whichever file the outer loop reached last."
+        ),
+        location="src/mcp_guard/choke_points.py",
+    ),
+    Default(
+        id="choke_points:visit:~key",
+        kind="dict-fallback",
+        value="0",
+        rationale=(
+            "A write site seen for the first time starts its count at "
+            "zero before incrementing; the count is pinned in the "
+            "inventory, so a changed count fails the audit."
+        ),
+        location="src/mcp_guard/choke_points.py",
+    ),
+    Default(
+        id="transport:StdioTransport._write_message:except:WriteDeniedError",
+        kind="except-path",
+        value="WriteDeniedError",
+        rationale=(
+            "A non-allowlisted JSON-RPC method is converted to "
+            "ConnectionError, the transport's existing fail-closed "
+            "error type, so callers handle a refused write exactly "
+            "like a dead server and nothing is written."
+        ),
+        location="src/mcp_guard/transport.py",
+    ),
 ]
 
 BY_ID: dict[str, Default] = {d.id: d for d in DEFAULTS}
