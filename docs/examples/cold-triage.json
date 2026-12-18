@@ -1,0 +1,58 @@
+{
+  "actor_id": "ocr-fallback",
+  "now": 1000000.0,
+  "windows": [
+    {
+      "actor_id": "ocr-fallback",
+      "window_start": 740800.0,
+      "window_end": 827200.0,
+      "activations": 2,
+      "total_calls": 1000
+    },
+    {
+      "actor_id": "ocr-fallback",
+      "window_start": 827200.0,
+      "window_end": 913600.0,
+      "activations": 2,
+      "total_calls": 1000
+    },
+    {
+      "actor_id": "ocr-fallback",
+      "window_start": 913600.0,
+      "window_end": 1000000.0,
+      "activations": 2,
+      "total_calls": 1000
+    }
+  ],
+  "drill_audit": {
+    "actor_id": "ocr-fallback",
+    "audited_at": 913600.0,
+    "drill_attempts": 50,
+    "drill_successes": 48,
+    "routing_confidences": [
+      0.9,
+      0.91,
+      0.89,
+      0.9,
+      0.92,
+      0.9
+    ],
+    "retention_probes": 50,
+    "retention_passes": 47
+  },
+  "traffic_audit": {
+    "actor_id": "ocr-fallback",
+    "audited_at": 913600.0,
+    "total_items": 10000,
+    "domain_items": 30
+  },
+  "dormancy_episodes": [
+    {
+      "actor_id": "ocr-fallback",
+      "dormant_since": -2456000.0,
+      "reappeared_at": -1592000.0,
+      "first_reappearance_success": true
+    }
+  ],
+  "last_activation_at": 913600.0
+}
