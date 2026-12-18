@@ -311,3 +311,38 @@ def test_step_with_no_inputs_mints_no_trust() -> None:
     step = ChainStep(name="internal", required_tier=TrustTier.DEVELOPER, inputs=())
     assert authorize_step(POLICY, step).output_tier is TrustTier.UNTRUSTED
     assert run_step(POLICY, step, "result").tier is TrustTier.UNTRUSTED
+
+
+def test_tamper_then_transform_does_not_launder() -> None:
+    """Mutating the tier then transforming must not wash the label clean."""
+    labeled = label("payload", Source(name="user-message"))
+    object.__setattr__(labeled, "tier", TrustTier.DEVELOPER)
+    with pytest.raises(ValueError, match="not intact"):
+        map_value(labeled, "washed", operation="wash")
+    with pytest.raises(ValueError, match="not intact"):
+        combine([labeled], "washed", operation="wash")
+    with pytest.raises(ChainDeniedError) as caught:
+        sanitize(POLICY, labeled, "human-review", operation="wash")
+    assert caught.value.reason is DenialReason.LABEL_TAMPERED
+
+
+def test_event_claiming_false_parent_tier_rejected() -> None:
+    """An event whose claimed input tier exceeds its parent output is forged."""
+    from mcp_guard.trust_chain import LabelEvent
+
+    original = label("payload", Source(name="user-message"))
+    forged = LabelEvent.create(
+        operation="wash",
+        input_tiers=(TrustTier.DEVELOPER,),
+        output_tier=TrustTier.DEVELOPER,
+        sanitizer_id=None,
+        parent_digests=(original.history[-1].digest,),
+        sources=original.sources,
+    )
+    with pytest.raises(ValueError, match="not intact"):
+        LabeledValue(
+            value="payload",
+            tier=TrustTier.DEVELOPER,
+            sources=original.sources,
+            history=(*original.history, forged),
+        )
