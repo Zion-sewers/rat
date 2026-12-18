@@ -9,6 +9,8 @@ import threading
 from types import TracebackType
 from typing import IO, Any, Self, cast
 
+from .choke_points import TriggerSource, WriteDeniedError, authorize_jsonrpc_write, require_write
+
 JsonDict = dict[str, Any]
 """A JSON-RPC message or result object. Values are dynamically shaped per
 method, so the boundary type stays permissive while every field access in
@@ -115,9 +117,7 @@ class StdioTransport:
         if params is not None:
             request["params"] = params
 
-        line = json.dumps(request) + "\n"
-        stdin.write(line)
-        stdin.flush()
+        self._write_message(stdin, method, request)
         self._last_request = request
         self._last_response_id = None
 
@@ -133,8 +133,24 @@ class StdioTransport:
         if params is not None:
             notification["params"] = params
 
-        line = json.dumps(notification) + "\n"
-        stdin.write(line)
+        self._write_message(stdin, method, notification)
+
+    @staticmethod
+    def _write_message(stdin: IO[str], method: str, message: JsonDict) -> None:
+        """The single choke point for writes to a server (rat #80).
+
+        Every JSON-RPC message this transport sends passes through here.
+        The method is authorized against the allowlist before any byte
+        is written; an unknown method fails closed with ConnectionError
+        and nothing reaches the server. The trigger is always the
+        library caller acting for the operator: server responses and
+        tool output never initiate a write through this function.
+        """
+        try:
+            require_write(authorize_jsonrpc_write(TriggerSource.LIBRARY_CALLER, method))
+        except WriteDeniedError as exc:
+            raise ConnectionError(f"Refusing to send non-allowlisted method: {method}") from exc
+        stdin.write(json.dumps(message) + "\n")
         stdin.flush()
 
     def _read_response(self) -> JsonDict:
