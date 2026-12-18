@@ -219,3 +219,95 @@ def test_property_tier_never_rises_without_registered_sanitizer() -> None:
         else:
             with pytest.raises(ChainDeniedError):
                 authorize_step(POLICY, step)
+
+
+def test_history_sanitizer_claim_checked_against_registry() -> None:
+    """A rise recorded in history by an unregistered sanitizer is denied.
+
+    Regression: the gate checked step-declared sanitizers but not
+    sanitizer ids embedded in a value's label history, so appending a
+    forged sanitize event laundered UNTRUSTED to DEVELOPER.
+    """
+    from mcp_guard.trust_chain import LabelEvent
+
+    original = label("payload", Source(name="user-message"))
+    forged = LabelEvent.create(
+        operation="launder",
+        input_tiers=(TrustTier.UNTRUSTED,),
+        output_tier=TrustTier.DEVELOPER,
+        sanitizer_id="trust-me",
+        parent_digests=(original.history[-1].digest,),
+        sources=original.sources,
+    )
+    laundered = LabeledValue(
+        value="payload",
+        tier=TrustTier.DEVELOPER,
+        sources=original.sources,
+        history=(*original.history, forged),
+    )
+    step = ChainStep(name="act", required_tier=TrustTier.DEVELOPER, inputs=(laundered,))
+    with pytest.raises(ChainDeniedError) as caught:
+        authorize_step(POLICY, step)
+    assert caught.value.reason is DenialReason.UNREGISTERED_SANITIZER
+
+
+def test_history_rise_above_registered_ceiling_is_denied() -> None:
+    from mcp_guard.trust_chain import LabelEvent
+
+    original = label("payload", Source(name="user-message"))
+    forged = LabelEvent.create(
+        operation="overclaim",
+        input_tiers=(TrustTier.UNTRUSTED,),
+        output_tier=TrustTier.DEVELOPER,
+        sanitizer_id="schema-validator",  # registered, ceiling TOOL
+        parent_digests=(original.history[-1].digest,),
+        sources=original.sources,
+    )
+    laundered = LabeledValue(
+        value="payload",
+        tier=TrustTier.DEVELOPER,
+        sources=original.sources,
+        history=(*original.history, forged),
+    )
+    step = ChainStep(name="act", required_tier=TrustTier.DEVELOPER, inputs=(laundered,))
+    with pytest.raises(ChainDeniedError) as caught:
+        authorize_step(POLICY, step)
+    assert caught.value.reason is DenialReason.UNREGISTERED_SANITIZER
+
+
+def test_run_step_labels_output_for_next_hop() -> None:
+    from mcp_guard.trust_chain import run_step
+
+    user_input = label("field", Source(name="user-message"))
+    step = ChainStep(
+        name="validate",
+        required_tier=TrustTier.TOOL,
+        inputs=(user_input,),
+        sanitizations=(StepSanitization(input_index=0, sanitizer_id="schema-validator"),),
+    )
+    output = run_step(POLICY, step, "clean-field")
+    assert output.tier is TrustTier.TOOL
+    assert output.sources == ("user-message",)
+    assert verify_label(output)
+    next_step = ChainStep(name="tool-action", required_tier=TrustTier.TOOL, inputs=(output,))
+    assert authorize_step(POLICY, next_step).output_tier is TrustTier.TOOL
+
+
+def test_run_step_denial_produces_no_output_label() -> None:
+    from mcp_guard.trust_chain import run_step
+
+    step = ChainStep(
+        name="admin-action",
+        required_tier=TrustTier.DEVELOPER,
+        inputs=(label("x", Source(name="user-message")),),
+    )
+    with pytest.raises(ChainDeniedError):
+        run_step(POLICY, step, "never")
+
+
+def test_step_with_no_inputs_mints_no_trust() -> None:
+    from mcp_guard.trust_chain import run_step
+
+    step = ChainStep(name="internal", required_tier=TrustTier.DEVELOPER, inputs=())
+    assert authorize_step(POLICY, step).output_tier is TrustTier.UNTRUSTED
+    assert run_step(POLICY, step, "result").tier is TrustTier.UNTRUSTED
