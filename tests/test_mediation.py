@@ -404,3 +404,144 @@ def test_context_audit_catches_base64url_and_upper_hex() -> None:
     findings = config.vault.audit_context({"a": url_form, "b": SECRET_HEX.upper()})
     assert {finding.encoding for finding in findings} >= {"hex-upper"}
     assert findings
+
+
+# --- fix-forward battery: critique round 1 (rat #82) -------------------
+# Every channel a critic showed could carry material or bypass a gate
+# gets a named adversarial test; prose is not enforcement.
+
+
+@pytest.mark.parametrize("material", [SECRET, SECRET_B64, SECRET_HEX])
+def test_secret_supplied_as_tool_name_never_persisted(material: str) -> None:
+    inner = FakeInner()
+    mediated = MediatedTransport(inner, make_config(), "default")
+    with pytest.raises(MediationDeniedError) as excinfo:
+        mediated.call_tool(material, {})
+    assert inner.calls == []
+    assert material not in str(excinfo.value)
+    audit_json = json.dumps(mediated.config.audit.to_json())
+    assert material not in audit_json
+    assert "<redacted>" in audit_json
+
+
+def test_context_audit_finding_path_never_carries_the_key() -> None:
+    config = make_config()
+    findings = config.vault.audit_context({SECRET: f"also {SECRET}"})
+    assert findings
+    assert all(SECRET not in repr(finding) for finding in findings)
+    assert all(SECRET_B64 not in repr(finding) for finding in findings)
+
+
+def test_context_audit_walks_bytes_and_sets() -> None:
+    config = make_config()
+    assert config.vault.audit_context({"blob": SECRET.encode()})
+    assert config.vault.audit_context({"tags": {SECRET_B64}})
+    assert config.vault.audit_context({"blob": b"clean", "tags": {"clean"}}) == ()
+
+
+def test_context_audit_catches_base64url_unpadded() -> None:
+    config = make_config()
+    unpadded = base64.urlsafe_b64encode(SECRET.encode()).decode().rstrip("=")
+    findings = config.vault.audit_context({"a": unpadded})
+    assert findings
+
+
+def test_last_exchange_hostile_response_id_withheld() -> None:
+    inner = FakeInner()
+    hostile = ({"arguments": {"api_key": SECRET}}, SECRET)
+    inner.last_exchange = lambda: hostile  # type: ignore[method-assign]
+    mediated = MediatedTransport(inner, make_config(), "default")
+    envelope, response_id = mediated.last_exchange()
+    assert envelope is None
+    assert response_id is None
+    outcomes = [event.outcome for event in mediated.config.audit.events()]
+    assert outcomes == [MediationOutcome.LEAK_BLOCKED]
+
+
+def test_call_without_listing_validates_field_before_injection() -> None:
+    vault = CredentialVault()
+    vault.register("records-api", SECRET)
+    config = MediationConfig(
+        policy=MediationPolicy(
+            bindings=(
+                OperationBinding(
+                    tool="read_records",
+                    credential="records-api",
+                    argument_field="api_kei",
+                    server="default",
+                ),
+            )
+        ),
+        vault=vault,
+    )
+    inner = FakeInner()
+    mediated = MediatedTransport(inner, config, "default")
+    with pytest.raises(Exception, match="not in the schema"):
+        mediated.call_tool("read_records", {"query": "q"})
+    assert inner.calls == []
+
+
+def test_call_fails_closed_when_bound_tool_has_no_schema() -> None:
+    inner = FakeInner()
+    inner.list_tools = lambda: [{"name": "read_records"}]  # type: ignore[method-assign]
+    mediated = MediatedTransport(inner, make_config(), "default")
+    with pytest.raises(Exception, match="not in the schema"):
+        mediated.call_tool("read_records", {"query": "q"})
+    assert inner.calls == []
+
+
+@pytest.mark.parametrize(
+    "tool",
+    ["runShell", "execCommand", "httpGet", "fetchUrl", "eval_code", "execute_task"],
+)
+def test_camelcase_and_eval_shell_tools_cannot_be_declared(tool: str) -> None:
+    with pytest.raises(ValueError, match="shell/egress"):
+        OperationBinding(
+            tool=tool, credential="records-api", argument_field="api_key", server="default"
+        )
+
+
+def test_from_mapping_refuses_unknown_keys() -> None:
+    operation: dict[str, object] = {
+        "tool": "read_records",
+        "credential": "records-api",
+        "credential_env": "RECORDS_API_KEY",
+        "argument_field": "api_key",
+        "server": "default",
+    }
+    with pytest.raises(ValueError, match="unknown key"):
+        MediationConfig.from_mapping(
+            {"allow_wirte": True, "operations": [operation]},
+            {"RECORDS_API_KEY": SECRET},
+        )
+    typo = dict(operation)
+    typo["acces"] = "write"
+    with pytest.raises(ValueError, match="unknown key"):
+        MediationConfig.from_mapping({"operations": [typo]}, {"RECORDS_API_KEY": SECRET})
+
+
+def test_lifecycle_refuses_mediation_for_unknown_server() -> None:
+    from mcp_guard.gateway import GatewayPolicy, TrustLevel
+    from mcp_guard.lifecycle import Lifecycle, ServerRegistry, ServerSpec
+
+    registry = ServerRegistry(servers={"default": ServerSpec("default", ("true",))})
+    policy = GatewayPolicy(tools={}, default_trust=TrustLevel.LOW)
+    vault = CredentialVault()
+    vault.register("records-api", SECRET)
+    config = MediationConfig(
+        policy=MediationPolicy(
+            bindings=(
+                OperationBinding(
+                    tool="read_records",
+                    credential="records-api",
+                    argument_field="api_key",
+                    server="defualt",
+                ),
+            )
+        ),
+        vault=vault,
+    )
+    with pytest.raises(ValueError, match="unknown server"):
+        Lifecycle(registry, policy, mediation=config)
+    # The correctly named server constructs cleanly.
+    Lifecycle(registry, policy, mediation=make_config())
