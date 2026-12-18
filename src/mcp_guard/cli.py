@@ -25,6 +25,7 @@ from .calibration import (
     evaluate_calibration,
     threshold_sensitivity,
 )
+from .cold_tool import TriageConfig, TriageVerdict, parse_triage_record, triage
 from .concealment import (
     ConcealmentBlockedError,
     ConcealmentScanner,
@@ -473,6 +474,35 @@ def build_parser() -> argparse.ArgumentParser:
         help="Multi-turn recovery floor where recovery is measured (absent: 1.0)",
     )
 
+    cold_parser = sub.add_parser(
+        "cold-triage",
+        help="Triage a cold tool: broken-in-drills vs rare-in-traffic",
+        description="Read one cold-tool triage record (JSON) and print "
+        "the decision (rat #86): cold threshold over recent windows, "
+        "both drill-time and traffic audits required before any "
+        "remediation verdict, readiness score with per-component "
+        "floors, dormancy and first-reappearance reactivation rate. "
+        "Exits 1 on a remediate verdict, 2 on input errors. An "
+        "example record ships at docs/examples/cold-triage.json.",
+    )
+    cold_parser.add_argument(
+        "--record",
+        required=True,
+        help="JSON triage record file: {actor_id, now, windows, "
+        "drill_audit, traffic_audit, dormancy_episodes, "
+        "last_activation_at}",
+    )
+    cold_parser.add_argument(
+        "--activation-threshold",
+        type=float,
+        help="Cold activation-rate ceiling (absent: 0.01)",
+    )
+    cold_parser.add_argument(
+        "--windows-required",
+        type=int,
+        help="Recent windows that must be observed (absent: 3)",
+    )
+
     return parser
 
 
@@ -497,6 +527,8 @@ def main(argv: list[str] | None = None) -> None:
         _run_calibration(args)
     elif args.command == "safety-eval":
         _run_safety_eval(args)
+    elif args.command == "cold-triage":
+        _run_cold_triage(args)
     else:
         parser.print_help()
 
@@ -2142,6 +2174,30 @@ def _run_safety_eval(args: argparse.Namespace) -> None:
         sys.exit(2)
     print(json.dumps(report.to_dict(), indent=2, sort_keys=True))
     if not report.passed:
+        sys.exit(1)
+
+
+def _run_cold_triage(args: argparse.Namespace) -> None:
+    """Cold-tool triage over one JSON record (rat #86).
+
+    Prints the decision as one JSON object. Exit 0 unless the
+    verdict is remediate (1, decision still prints) or the input
+    is invalid (2).
+    """
+    try:
+        data = json.loads(Path(args.record).read_text(encoding="utf-8"))
+        config = TriageConfig(
+            activation_threshold=(
+                args.activation_threshold if args.activation_threshold is not None else 0.01
+            ),
+            windows_required=(args.windows_required if args.windows_required is not None else 3),
+        )
+        decision = triage(parse_triage_record(data), config)
+    except (OSError, TypeError, ValueError) as e:
+        logger.error("Cold triage input error: %s", e)
+        sys.exit(2)
+    print(json.dumps(decision.to_dict(), indent=2, sort_keys=True))
+    if decision.verdict is TriageVerdict.REMEDIATE:
         sys.exit(1)
 
 
