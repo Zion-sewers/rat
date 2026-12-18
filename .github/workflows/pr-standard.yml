@@ -1,0 +1,12 @@
+name: pr-standard
+
+on:
+  pull_request:
+    types: [opened, edited, synchronize, reopened]
+
+permissions:
+  contents: read
+
+jobs:
+  pr-standard:
+    uses: Zion-sewers/.github/.github/workflows/pr-standard.yml@main
