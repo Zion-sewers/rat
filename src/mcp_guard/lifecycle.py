@@ -425,8 +425,7 @@ class Lifecycle:
             # an operator typo: refuse at construction, diagnosably,
             # instead of silently mediating an empty lane (rat #82).
             unknown_servers = sorted(
-                {binding.server for binding in mediation.policy.bindings}
-                - set(registry.servers)
+                {binding.server for binding in mediation.policy.bindings} - set(registry.servers)
             )
             if unknown_servers:
                 raise ValueError(
