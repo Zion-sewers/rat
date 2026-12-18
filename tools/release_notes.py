@@ -19,7 +19,7 @@ import re
 import subprocess
 import sys
 
-REPO_URL = "https://github.com/ShovalBenjer/mcp-guard"
+REPO_URL = "https://github.com/Zion-sewers/mcp-guard"
 _MERGE_SUBJECT = re.compile(r"^Merge (branch|pull request|remote)", re.IGNORECASE)
 _MD_ESCAPE = re.compile(r"([\\\[\]()!<>])")
 

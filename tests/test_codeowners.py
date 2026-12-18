@@ -11,7 +11,7 @@ text 2026-09-26 in #49. Two failure modes are pinned here:
 2. A wrong owner (typo'd user, nonexistent team) or a mis-ordered rule
    (specific rule shadowed by the catch-all) silently routes reviews to
    nobody. The org has a single member, so every owner must be exactly
-   @ShovalBenjer.
+   @Zion-sewers/maintainers.
 
 The matcher below implements the subset of CODEOWNERS semantics this file
 uses (`*` catch-all, `/dir/` directory prefix, `/FILE` root file, last
@@ -32,7 +32,7 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parents[1]
 CODEOWNERS = REPO_ROOT / "CODEOWNERS"
 
-SOLE_OWNER = "@ShovalBenjer"
+SOLE_OWNER = "@Zion-sewers/maintainers"
 
 # Pattern -> representative repo paths that must resolve to the owner of
 # that pattern (not merely to the catch-all default). Every path must exist
@@ -145,7 +145,7 @@ def test_file_is_clean_utf8_text() -> None:
 
 
 def test_nul_bytes_fail_validation() -> None:
-    for bad in (b"\x00\x01\x02binary", b"* @ShovalBenjer\x00\n"):
+    for bad in (b"\x00\x01\x02binary", b"* @Zion-sewers/maintainers\x00\n"):
         try:
             parse_codeowners(bad)
         except ValueError:
@@ -165,17 +165,17 @@ def test_non_utf8_bytes_without_nul_fail_validation() -> None:
 
 
 def test_inline_comment_is_stripped_not_read_as_owner() -> None:
-    rules = parse_codeowners(b"/src/ @ShovalBenjer #This is an inline comment.\n")
+    rules = parse_codeowners(b"/src/ @Zion-sewers/maintainers #This is an inline comment.\n")
     assert rules == [("/src/", [SOLE_OWNER])]
 
 
 def test_unsupported_pattern_forms_are_rejected() -> None:
     for bad in (
-        b"*.js @ShovalBenjer\n",
-        b"/src/**/*.py @ShovalBenjer\n",
-        b"docs/*.md @ShovalBenjer\n",
-        b"/ @ShovalBenjer\n",
-        b"/!foo/ @ShovalBenjer\n",
+        b"*.js @Zion-sewers/maintainers\n",
+        b"/src/**/*.py @Zion-sewers/maintainers\n",
+        b"docs/*.md @Zion-sewers/maintainers\n",
+        b"/ @Zion-sewers/maintainers\n",
+        b"/!foo/ @Zion-sewers/maintainers\n",
     ):
         try:
             parse_codeowners(bad)
