@@ -10,7 +10,7 @@ By participating in this project, you agree to maintain a respectful and inclusi
 
 ### Reporting Bugs
 
-Before opening a bug report, please check [existing issues](https://github.com/ShovalBenjer/mcp-guard/issues) to avoid duplicates. When filing a bug report, include:
+Before opening a bug report, please check [existing issues](https://github.com/Zion-sewers/mcp-guard/issues) to avoid duplicates. When filing a bug report, include:
 
 - mcp-guard version (`mcp-guard --version` or `pip show mcp-guard`)
 - Python version
@@ -29,7 +29,7 @@ Feature requests are welcome. Please describe:
 ### Development Setup
 
 ```bash
-git clone https://github.com/ShovalBenjer/mcp-guard.git
+git clone https://github.com/Zion-sewers/mcp-guard.git
 cd mcp-guard
 pip install -e ".[dev]"
 ```

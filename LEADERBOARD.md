@@ -1,6 +1,6 @@
 # MCP Server Security Leaderboard
 
-Results from running [mcp-guard](https://github.com/ShovalBenjer/mcp-guard) against popular MCP servers.
+Results from running [mcp-guard](https://github.com/Zion-sewers/mcp-guard) against popular MCP servers.
 
 **Last updated: 2026-06-03**
 **mcp-guard version: 0.2.1**
@@ -107,7 +107,7 @@ To reproduce leaderboard results:
 
 ```bash
 # Clone and install
-git clone https://github.com/ShovalBenjer/mcp-guard.git
+git clone https://github.com/Zion-sewers/mcp-guard.git
 cd mcp-guard
 pip install -e ".[dev]"
 

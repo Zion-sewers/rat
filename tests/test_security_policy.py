@@ -74,7 +74,7 @@ def test_supported_series_matches_pyproject_version() -> None:
 def test_single_contact_shared_by_security_md_and_security_txt() -> None:
     """The advisory form is the only reporting channel; no email exists.
 
-    The address previously listed here (security@shovalbenjer.com)
+    The address previously listed here (security@Zion-sewers.com)
     belongs to a domain with no MX record (NXDOMAIN), so it could
     never receive a report. Private vulnerability reporting is
     enabled on this repo, so the advisory form is the channel, and

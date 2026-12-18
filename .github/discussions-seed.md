@@ -17,7 +17,7 @@ mutation {
 Get `R_kgDOSwDcwA` via:
 
 ```graphql
-query { repository(owner: "ShovalBenjer", name: "mcp-guard") { id } }
+query { repository(owner: "Zion-sewers", name: "mcp-guard") { id } }
 ```
 
 > Status (2026-09-26): Discussions are enabled on mcp-guard. The

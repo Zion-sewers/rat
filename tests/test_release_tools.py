@@ -250,5 +250,5 @@ class TestEscapeMd:
         # bare URLs (no markup chars) are autolinked by GFM's extension and
         # cannot be neutralized by escaping; they render as the raw URL
         # itself (no disguised link text) — documented accepted residual.
-        benign = "fix: see https://github.com/ShovalBenjer/mcp-guard/issues/37"
+        benign = "fix: see https://github.com/Zion-sewers/mcp-guard/issues/37"
         assert escape_md(benign) == benign

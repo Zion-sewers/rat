@@ -1,4 +1,4 @@
-"""Domain-neutrality lint: fintech/fraud/credit/risk-domain language must never
+"""Domain-neutrality lint: regulated-industry/fraud/credit/risk-domain language must never
 appear in mcp-guard source, tests, or docs. Threat scenarios use neutral
 tool-call/API domains only. See issue #63 (neutralized 2026-09-28).
 
@@ -58,6 +58,6 @@ def test_no_fintech_fraud_domain_language():
                     rel = path.relative_to(REPO_ROOT)
                     violations.append(f"{rel}:{lineno}: matches {pattern!r}")
     assert not violations, (
-        "Fintech/fraud-domain language detected "
+        "regulated-industry/fraud-domain language detected "
         "(use neutral tool-call/API domains instead):\n" + "\n".join(violations)
     )

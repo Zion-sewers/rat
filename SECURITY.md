@@ -192,6 +192,6 @@ does today, including the limits.
   the user's to disclose to those servers' maintainers; mcp-guard
   does not report them anywhere.
 - The project was renamed from `mcp-guard` to `rat` in the
-  `Zion-sewers` organization; old `ShovalBenjer/mcp-guard` and
+  `Zion-sewers` organization; old `Zion-sewers/mcp-guard` and
   `Zion-sewers/mcp-guard` URLs redirect to `Zion-sewers/rat`.
   Canonical links in this file use `Zion-sewers/rat`.
