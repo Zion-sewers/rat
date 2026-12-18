@@ -3727,9 +3727,9 @@ DEFAULTS: list[Default] = [
         location="src/mcp_guard/choke_points.py",
     ),
     Default(
-        id="choke_points:visit:param:module",
+        id="choke_points:visit_write_sites:param:module",
         kind="param-default",
-        value="path.name",
+        value="path.relative_to(root).as_posix()",
         rationale=(
             "Binds the loop variable into the recursive visitor so each "
             "file's write sites are attributed to that file, not to "
@@ -3738,7 +3738,7 @@ DEFAULTS: list[Default] = [
         location="src/mcp_guard/choke_points.py",
     ),
     Default(
-        id="choke_points:visit:~key",
+        id="choke_points:visit_write_sites:~key",
         kind="dict-fallback",
         value="0",
         rationale=(
@@ -3759,6 +3759,27 @@ DEFAULTS: list[Default] = [
             "like a dead server and nothing is written."
         ),
         location="src/mcp_guard/transport.py",
+    ),
+    Default(
+        id="choke_points:visit_authorize_sites:param:module",
+        kind="param-default",
+        value="module",
+        rationale=(
+            "Binds the loop variable into the recursive visitor so each "
+            "file's authorizer call sites are attributed to that file."
+        ),
+        location="src/mcp_guard/choke_points.py",
+    ),
+    Default(
+        id="semantic:OllamaSemanticScorer._chat:except:WriteDeniedError",
+        kind="except-path",
+        value="WriteDeniedError",
+        rationale=(
+            "A choke-point denial of the outbound POST is a scorer "
+            "failure, never a silent skip: it raises SemanticScorerError "
+            "like every other transport failure in _chat."
+        ),
+        location="src/mcp_guard/semantic.py",
     ),
 ]
 
