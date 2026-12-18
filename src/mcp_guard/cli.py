@@ -7,6 +7,7 @@ import hashlib
 import json
 import logging
 import math
+import os
 import sys
 import time
 from collections.abc import Mapping
@@ -62,6 +63,7 @@ from .lifecycle import (
     ServerSpec,
     TeardownFailedError,
 )
+from .mediation import MediationConfig, MediationError
 from .report import FuzzReport
 from .scanner import Scanner
 from .transport import JsonDict, StdioTransport
@@ -201,6 +203,21 @@ def build_parser() -> argparse.ArgumentParser:
             "check — a call outside it is off-graph, recorded, and "
             "denied before send when the policy opts into enforce "
             "mode. Without it the side-task check is unavailable."
+        ),
+    )
+    gateway_parser.add_argument(
+        "--mediation",
+        help=(
+            "JSON credential-mediation file (rat #82): "
+            '{"allow_write": false, "operations": [{"tool": ..., '
+            '"credential": ..., "credential_env": ..., '
+            '"argument_field": ..., "access": "read"}]}. The agent lane '
+            "may call only the declared fixed read-mostly tool set; the "
+            "mediation layer reads each secret from its own environment "
+            "(credential_env names the variable) and injects it at the "
+            "transport boundary, so the agent requests operations and "
+            "receives results only. A missing variable exits 1: the "
+            "session never starts unmediated by accident."
         ),
     )
     gateway_parser.add_argument("server_command", nargs=argparse.REMAINDER)
@@ -840,6 +857,7 @@ def _handle_gateway_line(session: _GatewaySession, line: str) -> None:
         IdentityError,
         ConcealmentBlockedError,
         SideTaskDeniedError,
+        MediationError,
     ) as e:
         # Identity denials (rat #70) print the same denied line as trust
         # denials, with the audit delta carrying the identity_denied /
@@ -994,6 +1012,22 @@ def _run_gateway(args: argparse.Namespace) -> None:
     # allowlist is the declared task graph. A malformed contract exits
     # 1, like a malformed policy file: the session never starts with a
     # silently unbound side-task check.
+    # Credential mediation (rat #82): secrets resolve from this
+    # process's environment at load; a malformed file or a missing
+    # variable exits 1, like a malformed policy file.
+    mediation: MediationConfig | None = None
+    if args.mediation:
+        try:
+            mediation_data = json.loads(Path(args.mediation).read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as e:
+            logger.error("Cannot load mediation file %s: %s", args.mediation, e)
+            sys.exit(1)
+        try:
+            mediation = MediationConfig.from_mapping(mediation_data, os.environ)
+        except (TypeError, ValueError) as e:
+            logger.error("Invalid mediation file: %s", e)
+            sys.exit(1)
+
     contract: DelegationContract | None = None
     if args.contract:
         try:
@@ -1031,7 +1065,7 @@ def _run_gateway(args: argparse.Namespace) -> None:
         default_server = "default"
 
     try:
-        lifecycle = Lifecycle(registry, policy, contract=contract)
+        lifecycle = Lifecycle(registry, policy, contract=contract, mediation=mediation)
         session = _GatewaySession(lifecycle, default_server, identity)
         # A single-server session that fails before its first line (begin
         # or tools/list) still closes with a gateway_closed line carrying
@@ -1125,6 +1159,10 @@ def _run_gateway(args: argparse.Namespace) -> None:
             closing["audit"] = gateway_audit
         if server_audits is not None:
             closing["server_audits"] = server_audits
+        if mediation is not None:
+            # Mediation audit (rat #82): tool, credential name, access,
+            # outcome only, never values; safe to print as-is.
+            closing["mediation_audit"] = mediation.audit.to_json()
         print(json.dumps(closing))
         if teardown_failed or startup_error is not None:
             sys.exit(1)

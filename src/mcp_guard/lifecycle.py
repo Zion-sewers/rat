@@ -81,6 +81,7 @@ from .gateway import (
     TrustLevel,
 )
 from .identity import IdentityContext, ScopeDeniedError, ScopeExpiredError
+from .mediation import MediatedTransport, MediationConfig
 from .transport import JsonDict, StdioTransport
 
 __all__ = [
@@ -396,6 +397,12 @@ class Lifecycle:
     An optional delegation contract bound at construction (rat #75) is
     passed to every task gateway as the declared task graph for the
     concealment side-task check; unbound, that check is unavailable.
+
+    An optional mediation config bound at construction (rat #82) wraps
+    every task transport in a ``MediatedTransport``: the agent lane
+    requests operations from the fixed read-mostly set and receives
+    results only, while the mediation layer injects the credential at
+    the transport boundary. Unbound, transports run unmediated.
     One contract governs the whole lifecycle: a multi-task session with
     different declared graphs cannot express per-task allowlists yet.
     Not thread-safe: ``begin_task`` / ``end_task`` assume a single caller.
@@ -407,11 +414,13 @@ class Lifecycle:
         policy: GatewayPolicy,
         transport_factory: TransportFactory | None = None,
         contract: ToolAllowlist | None = None,
+        mediation: MediationConfig | None = None,
     ) -> None:
         self._registry = registry
         self._policy = policy
         self._factory = transport_factory if transport_factory is not None else _default_transport
         self._contract = contract
+        self._mediation = mediation
         self._tasks: dict[str, _Task] = {}
         self._audit = LifecycleAuditLog()
         self._tokenizer = PiiTokenizer()
@@ -419,6 +428,10 @@ class Lifecycle:
     @property
     def registry(self) -> ServerRegistry:
         return self._registry
+
+    @property
+    def mediation(self) -> MediationConfig | None:
+        return self._mediation
 
     @property
     def audit_log(self) -> LifecycleAuditLog:
@@ -553,7 +566,15 @@ class Lifecycle:
         try:
             for name in names:
                 spec = self._registry.servers[name]
-                transport = self._factory(spec.command)
+                raw_transport = self._factory(spec.command)
+                # Credential mediation (rat #82): wrap before start so
+                # teardown, listing, and calls all run mediated; the
+                # wrapper delegates start/stop/liveness to the inner.
+                transport: ServerTransport = (
+                    MediatedTransport(raw_transport, self._mediation)
+                    if self._mediation is not None
+                    else raw_transport
+                )
                 current = transport
                 current_name = name
                 transport.start()

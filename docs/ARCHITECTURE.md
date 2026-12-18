@@ -397,6 +397,45 @@ before the junior starts, and an admitted delegation is audited under
 the scope's token; without `--identity` the junior's ceiling is the
 contract alone.
 
+### Credential-Hiding Tool Mediation (rat #82)
+
+`src/mcp_guard/mediation.py` is the layer that holds credential
+material so the agent never does. The operator declares a fixed
+read-mostly tool set (`--mediation` on the gateway subcommand): each
+operation binds one tool to one credential and one argument field the
+mediator owns. Secrets resolve from the mediation process's own
+environment (`credential_env` names the variable), never from the
+file and never from the agent. The lifecycle wraps every task
+transport in a `MediatedTransport`; the agent requests an operation
+and receives the result only, while the credential is injected into
+the outbound arguments below the agent boundary.
+
+Enforcement, all before or at the boundary: a tool outside the fixed
+set is denied before any send; a WRITE binding is refused at
+construction unless `allow_write` is explicitly set; there is no
+shell or egress operation kind to declare, and shell/egress tool
+names are refused at declaration. `list_tools` shows only fixed-set
+tools with the credential field stripped from the schema. An agent
+that supplies the credential field, or whose arguments carry
+registered credential material (plain, base64, or hex), is refused
+and the material is not forwarded. A result containing registered
+material is withheld whole; inner error text is wrapped to the
+exception type name only. `CredentialVault.audit_context` verifies an
+arbitrary agent context carries no registered secret in any checked
+encoding, reporting credential name, path, and encoding, never the
+value. The mediation audit log records tool, credential name, access,
+and outcome only, and prints in the gateway closing line as
+`mediation_audit`.
+
+Boundaries: mediation assumes the agent lane is a model context
+behind the gateway, not arbitrary code execution in this process;
+the fixed set with no shell keeps that assumption true. The mediator
+cannot know a tool's semantics, so binding a credential to a tool
+that itself executes commands is an operator declaration the name
+check cannot catch. Detection is substring matching over
+plain/base64/hex forms; a secret transformed by a colluding server
+is outside this layer.
+
 ### Memory Poisoning Defenses (rat #71)
 
 Source: Pritam Dash et al., "From Untrusted Input to Trusted Memory"
