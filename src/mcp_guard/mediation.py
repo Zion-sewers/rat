@@ -688,9 +688,7 @@ class MediatedTransport:
         binding = self._config.policy.binding_for(self._server, tool_name)
         if binding is None:
             audit.record(safe_tool, None, None, MediationOutcome.DENIED_NOT_IN_SET)
-            raise MediationDeniedError(
-                f"tool {safe_tool!r} is not in the mediated fixed tool set"
-            )
+            raise MediationDeniedError(f"tool {safe_tool!r} is not in the mediated fixed tool set")
         if binding.argument_field in arguments:
             audit.record(
                 safe_tool,
