@@ -251,22 +251,41 @@ def _history_is_intact(
 ) -> bool:
     if not sources or not history:
         return False
-    seen: set[str] = set()
+    by_digest: dict[str, LabelEvent] = {}
     for event in history:
         if event.digest != event.recomputed_digest():
             return False
-        if any(parent not in seen for parent in event.parent_digests):
+        if any(parent not in by_digest for parent in event.parent_digests):
             return False
-        # A rise above the lowest input is sanitization or it is
-        # laundering. Only a named sanitizer may do it.
-        if (
-            event.input_tiers
-            and event.sanitizer_id is None
-            and tier_rank(event.output_tier)
-            > min(tier_rank(input_tier) for input_tier in event.input_tiers)
-        ):
+        parents = [by_digest[parent] for parent in event.parent_digests]
+        if parents:
+            # Claimed inputs must be the parents' actual outputs, and
+            # claimed sources the parents' sources: an event may not
+            # invent a higher-trust parentage than its history shows.
+            # This is what stops tamper-then-transform laundering,
+            # where a mutated tier is washed through a transformation
+            # into a fresh, self-consistent-looking history.
+            if event.input_tiers != tuple(parent.output_tier for parent in parents):
+                return False
+            parent_sources: list[str] = []
+            for parent in parents:
+                for source in parent.sources:
+                    if source not in parent_sources:
+                        parent_sources.append(source)
+            if event.sources != tuple(parent_sources):
+                return False
+            floor = _min_tier(list(event.input_tiers))
+            if event.sanitizer_id is None:
+                # No sanitizer: output is exactly the taint minimum.
+                if event.output_tier is not floor:
+                    return False
+            elif tier_rank(event.output_tier) < tier_rank(floor):
+                # Sanitization never lowers a tier.
+                return False
+        elif event.input_tiers or len(event.sources) != 1:
+            # Genesis events label one source and claim no inputs.
             return False
-        seen.add(event.digest)
+        by_digest[event.digest] = event
     final = history[-1]
     return final.output_tier is tier and final.sources == sources
 
@@ -312,6 +331,8 @@ def _merged_sources(inputs: Sequence[LabeledValue[object]]) -> tuple[str, ...]:
 
 def map_value(labeled: LabeledValue[object], new_value: U, operation: str) -> LabeledValue[U]:
     """Transform one labeled value; the tier survives unchanged."""
+    if not verify_label(labeled):
+        raise ValueError("cannot transform a value whose label is not intact")
     if not operation.strip():
         raise ValueError("operation must be non-empty")
     event = LabelEvent.create(
@@ -336,6 +357,8 @@ def combine(
     """Combine labeled inputs; output tier is the minimum input tier."""
     if not inputs:
         raise ValueError("combine requires at least one labeled input")
+    if any(not verify_label(labeled) for labeled in inputs):
+        raise ValueError("cannot combine a value whose label is not intact")
     if not operation.strip():
         raise ValueError("operation must be non-empty")
     output_tier = _min_tier([labeled.tier for labeled in inputs])
@@ -399,6 +422,13 @@ def sanitize(
     An unregistered sanitizer is denied, not ignored. Sanitization
     never lowers a tier and never exceeds the declared ceiling.
     """
+    if not verify_label(labeled):
+        raise ChainDeniedError(
+            step_name=operation,
+            reason=DenialReason.LABEL_TAMPERED,
+            required_tier=labeled.tier,
+            actual_tier=labeled.tier,
+        )
     declaration = policy.declaration_for(sanitizer_id)
     if declaration is None:
         raise ChainDeniedError(
