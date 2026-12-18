@@ -405,7 +405,18 @@ read-mostly tool set (`--mediation` on the gateway subcommand): each
 operation binds one server and tool to one credential and one argument
 field the mediator owns, so a credential is never injected into a
 same-named tool on another server. Bindings are validated against the
-server's offered tools and schema at listing; a typo fails closed. Secrets resolve from the mediation process's own
+server's offered tools and schema at listing and again before the
+first call, so a caller that never lists cannot bypass validation; a
+typo, a bound tool with no declared schema, an unknown server name,
+and an unknown config key all fail closed at load or first use.
+Example mediation file (single-server session, server name
+`default`; in registry mode use the registry name):
+
+```json
+{"allow_write": false, "operations": [{"tool": "read_records",
+"credential": "records-api", "credential_env": "RECORDS_API_KEY",
+"argument_field": "api_key", "server": "default", "access": "read"}]}
+``` Secrets resolve from the mediation process's own
 environment (`credential_env` names the variable), never from the
 file and never from the agent, and the consumed variables are scrubbed
 from the gateway environment so spawned servers do not inherit them. The lifecycle wraps every task
@@ -426,7 +437,13 @@ material is withheld whole; inner error text is wrapped to the
 exception type name only. `CredentialVault.audit_context` verifies an
 arbitrary agent context carries no registered secret in any checked
 encoding, reporting credential name, path, and encoding, never the
-value. The mediation audit log records tool, credential name, access,
+value, and a finding path never copies a context key that carries
+material. Agent-supplied strings reach the audit log and error
+messages only through `CredentialVault.safe_label`, so material
+supplied as a tool name is recorded as `<redacted>`, never persisted;
+the `last_exchange` response id is scanned before it crosses back,
+so a server cannot echo the credential as its response id. The
+mediation audit log records tool, credential name, access,
 and outcome only, and prints in the gateway closing line as
 `mediation_audit`; every closing line also carries
 `mediation_enabled`, so an unmediated session never looks mediated.
@@ -438,7 +455,12 @@ cannot know a tool's semantics, so binding a credential to a tool
 that itself executes commands is an operator declaration the name
 check cannot catch. Detection is substring matching over
 plain/base64/hex forms; a secret transformed by a colluding server
-is outside this layer.
+is outside this layer. Injection supports one top-level argument
+field: header-auth servers cannot be mediated yet, and because
+consumed variables are scrubbed before servers spawn, a server that
+authenticates from its own environment cannot be mediated this way
+either. Mediation is opt-in per session (`--mediation`); without it
+the closing line reports `mediation_enabled` false.
 
 ### Memory Poisoning Defenses (rat #71)
 
