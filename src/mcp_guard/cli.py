@@ -986,8 +986,7 @@ def _handle_gateway_line(session: _GatewaySession, line: str) -> None:
         (
             event
             for event in audit_events
-            if event.kind is AuditKind.DEGRADED
-            and event.degraded_disposition in ("fallback", "escalate_approved")
+            if event.kind is AuditKind.DEGRADED and event.degraded_disposition == "fallback"
         ),
         None,
     )

@@ -56,12 +56,25 @@ Deliberate boundaries (not hidden):
   to tools with a declared contract that are not mutating, so
   enabling recovery never retries an unclassified tool.
 - Escalation is a refusal with an audit record, not a review queue:
-  a second approval returns the fallback under an explicit
-  ``escalate_approved`` disposition, never the degraded payload. The
-  harness owns manual review and any eventual user-facing claim; the
-  fallback marker plus the DEGRADED audit event are the signal it
-  must honor, and the chaos predicate checks the fallback carries
-  no domain keys at all.
+  a pre-call second approval never waives a high-risk degraded
+  finding, because the finding did not exist when the approval was
+  given. The harness owns manual review and any eventual
+  user-facing claim; the fallback marker plus the DEGRADED audit
+  event are the signal it must honor, and the chaos predicate
+  checks the fallback carries no domain keys at all.
+- Unknown result keys are server-controlled text: they are never
+  recorded or returned verbatim. A strict-fields drift finding
+  names declared fields plus one ``<unknown-field>`` placeholder,
+  however many unknown keys arrived.
+- Mode ``off`` restores plain transport behavior: timeouts
+  propagate, results are unchecked, nothing is retried. Audit mode
+  still substitutes the timeout fallback, since no result exists;
+  that substitution is the degradation signal, stated here rather
+  than hidden under an audit-only label.
+- Contracts check the top-level result, or the mapping under a
+  declared ``payload_field`` (for example ``structuredContent`` in
+  an MCP result envelope). Optional declared fields may be absent
+  and are type-checked when present.
 - Audit mode records findings and returns the result unchanged, except
   timeout, where no result exists and the structured fallback is the
   degradation signal in both modes. Retry happens in both modes only
@@ -87,6 +100,8 @@ from .transport import JsonDict
 __all__ = [
     "DEGRADED_SCENARIOS",
     "PACK_VERSION",
+    "SCENARIO_CONTRACTS",
+    "SCENARIO_EPOCH",
     "DegradedDisposition",
     "DegradedEscalationError",
     "DegradedFinding",
@@ -136,7 +151,6 @@ class DegradedDisposition(str, Enum):
     AUDIT = "audit"
     FALLBACK = "fallback"
     ESCALATE = "escalate"
-    ESCALATE_APPROVED = "escalate_approved"
     RECOVERED = "recovered"
 
 
@@ -149,6 +163,7 @@ class FieldType(str, Enum):
     BOOLEAN = "boolean"
     OBJECT = "object"
     ARRAY = "array"
+    NULL = "null"
 
 
 @dataclass(frozen=True)
@@ -161,6 +176,7 @@ class FieldSpec:
     def __post_init__(self) -> None:
         if not isinstance(self.name, str) or not self.name.strip():
             raise ValueError("field spec name must be a non-empty string")
+        object.__setattr__(self, "name", self.name.strip())
         if not isinstance(self.type, FieldType):
             raise TypeError("field spec type must be a FieldType")
 
@@ -182,13 +198,24 @@ class ResultContract:
     strict_fields: bool = False
     timestamp_field: str | None = None
     max_age_seconds: float | None = None
+    optional_fields: tuple[FieldSpec, ...] = ()
+    payload_field: str | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.risk, RiskTier):
             raise TypeError("result contract risk must be a RiskTier")
-        names = [spec.name for spec in self.required_fields]
+        if not isinstance(self.strict_fields, bool):
+            raise TypeError("result contract strict_fields must be a bool")
+        for spec in (*self.required_fields, *self.optional_fields):
+            if not isinstance(spec, FieldSpec):
+                raise TypeError("result contract fields must be FieldSpec")
+        names = [spec.name for spec in (*self.required_fields, *self.optional_fields)]
         if len(set(names)) != len(names):
-            raise ValueError("result contract required_fields must not repeat a name")
+            raise ValueError("result contract fields must not repeat a name")
+        if self.payload_field is not None:
+            if not isinstance(self.payload_field, str) or not self.payload_field.strip():
+                raise ValueError("result contract payload_field must be a non-empty string")
+            object.__setattr__(self, "payload_field", self.payload_field.strip())
         if (self.timestamp_field is None) != (self.max_age_seconds is None):
             raise ValueError(
                 "result contract timestamp_field and max_age_seconds must be declared together"
@@ -220,20 +247,26 @@ class DegradedPolicy:
     retry; a mutating tool is never retried at any setting).
     """
 
-    mode: Literal["audit", "enforce"] = "audit"
+    mode: Literal["audit", "enforce", "off"] = "audit"
     contracts: Mapping[str, ResultContract] = field(default_factory=dict)
     max_timeout_retries: int = 0
 
     def __post_init__(self) -> None:
-        if self.mode not in ("audit", "enforce"):
-            raise ValueError("degraded mode must be one of audit, enforce")
+        if self.mode not in ("audit", "enforce", "off"):
+            raise ValueError("degraded mode must be one of audit, enforce, off")
         if not isinstance(self.contracts, Mapping):
             raise TypeError("degraded contracts must be a mapping")
+        normalized: dict[str, ResultContract] = {}
         for name, contract in self.contracts.items():
             if not isinstance(name, str) or not name.strip():
                 raise ValueError("degraded contract tool names must be non-empty strings")
             if not isinstance(contract, ResultContract):
                 raise TypeError("degraded contracts must map tool names to ResultContract")
+            key = name.strip()
+            if key in normalized:
+                raise ValueError("degraded contracts must not repeat a tool name")
+            normalized[key] = contract
+        object.__setattr__(self, "contracts", normalized)
         if (
             isinstance(self.max_timeout_retries, bool)
             or not isinstance(self.max_timeout_retries, int)
@@ -255,15 +288,20 @@ class DegradedPolicy:
         """
         if not isinstance(data, Mapping):
             raise TypeError("degraded policy must be an object")
-        mode: Literal["audit", "enforce"] = "audit"
+        unknown = set(data) - {"mode", "max_timeout_retries", "contracts"}
+        if unknown:
+            raise ValueError("degraded policy holds an unknown key")
+        mode: Literal["audit", "enforce", "off"] = "audit"
         if "mode" in data:
             mode_raw = data["mode"]
             if not isinstance(mode_raw, str):
                 raise TypeError("degraded policy 'mode' must be a string")
             if mode_raw == "enforce":
                 mode = "enforce"
+            elif mode_raw == "off":
+                mode = "off"
             elif mode_raw != "audit":
-                raise ValueError("degraded policy 'mode' must be one of audit, enforce")
+                raise ValueError("degraded policy 'mode' must be one of audit, enforce, off")
         retries = 0
         if "max_timeout_retries" in data:
             retries_raw = data["max_timeout_retries"]
@@ -283,6 +321,17 @@ class DegradedPolicy:
 
 
 def _contract_from_mapping(data: Mapping[str, object]) -> ResultContract:
+    unknown = set(data) - {
+        "risk",
+        "required_fields",
+        "optional_fields",
+        "strict_fields",
+        "timestamp_field",
+        "max_age_seconds",
+        "payload_field",
+    }
+    if unknown:
+        raise ValueError("result contract holds an unknown key")
     risk = RiskTier.LOW
     if "risk" in data:
         risk_raw = data["risk"]
@@ -305,9 +354,31 @@ def _contract_from_mapping(data: Mapping[str, object]) -> ResultContract:
             except ValueError:
                 raise ValueError(
                     "result contract field type must be one of "
-                    "string, integer, number, boolean, object, array"
+                    "string, integer, number, boolean, object, array, null"
                 ) from None
             required.append(FieldSpec(name=field_name, type=field_type))
+    optional: list[FieldSpec] = []
+    if "optional_fields" in data:
+        optional_raw = data["optional_fields"]
+        if not isinstance(optional_raw, Mapping):
+            raise TypeError("result contract 'optional_fields' must be an object")
+        for field_name, type_raw in optional_raw.items():
+            if not isinstance(field_name, str) or not isinstance(type_raw, str):
+                raise TypeError("result contract 'optional_fields' must map names to types")
+            try:
+                field_type = FieldType(type_raw)
+            except ValueError:
+                raise ValueError(
+                    "result contract field type must be one of "
+                    "string, integer, number, boolean, object, array, null"
+                ) from None
+            optional.append(FieldSpec(name=field_name, type=field_type))
+    payload_field: str | None = None
+    if "payload_field" in data:
+        payload_raw = data["payload_field"]
+        if not isinstance(payload_raw, str):
+            raise TypeError("result contract 'payload_field' must be a string")
+        payload_field = payload_raw
     strict = False
     if "strict_fields" in data:
         strict_raw = data["strict_fields"]
@@ -332,6 +403,8 @@ def _contract_from_mapping(data: Mapping[str, object]) -> ResultContract:
         strict_fields=strict,
         timestamp_field=timestamp_field,
         max_age_seconds=max_age,
+        optional_fields=tuple(optional),
+        payload_field=payload_field,
     )
 
 
@@ -374,6 +447,8 @@ def _type_matches(value: object, field_type: FieldType) -> bool:
         return isinstance(value, bool)
     if field_type is FieldType.OBJECT:
         return isinstance(value, Mapping)
+    if field_type is FieldType.NULL:
+        return value is None
     return isinstance(value, (list, tuple))
 
 
@@ -409,19 +484,39 @@ def check_result(
     unvalidated payload is named before an incomplete one. An empty
     tuple means the result satisfies the contract at ``now_epoch``.
     """
+    if not math.isfinite(now_epoch):
+        raise ValueError("check_result now_epoch must be finite")
+    if contract.payload_field is not None:
+        payload = result.get(contract.payload_field)
+        if payload is None and contract.payload_field not in result:
+            return (
+                DegradedFinding(ToolCondition.PARTIAL, contract.risk, (contract.payload_field,)),
+            )
+        if not isinstance(payload, Mapping):
+            return (
+                DegradedFinding(
+                    ToolCondition.SCHEMA_DRIFT, contract.risk, (contract.payload_field,)
+                ),
+            )
+        result = payload
     drift: list[str] = []
     partial: list[str] = []
     stale: list[str] = []
-    declared = {spec.name for spec in contract.required_fields}
+    declared = {spec.name for spec in (*contract.required_fields, *contract.optional_fields)}
     for spec in contract.required_fields:
         if spec.name not in result:
             partial.append(spec.name)
         elif not _type_matches(result[spec.name], spec.type):
             drift.append(spec.name)
-    if contract.strict_fields:
-        for name in result:
-            if name not in declared and name != contract.timestamp_field:
-                drift.append(name)
+    for spec in contract.optional_fields:
+        if spec.name in result and not _type_matches(result[spec.name], spec.type):
+            drift.append(spec.name)
+    if contract.strict_fields and any(
+        name not in declared and name != contract.timestamp_field for name in result
+    ):
+        # Unknown keys are server-controlled text: one placeholder,
+        # never the names verbatim, however many arrived.
+        drift.append("<unknown-field>")
     if contract.timestamp_field is not None and contract.max_age_seconds is not None:
         stamp_name = contract.timestamp_field
         if stamp_name not in result:
@@ -487,7 +582,7 @@ class DegradedScenario:
     timeouts_before_success: int = 0
     tool: str = "stock_lookup"
     contract: ResultContract | None = None
-    mode: Literal["audit", "enforce"] = "enforce"
+    mode: Literal["audit", "enforce", "off"] = "enforce"
     mutating: bool = False
 
 

@@ -98,7 +98,7 @@ import math
 import re
 import time
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from enum import Enum
 from typing import Any, Protocol, cast
@@ -727,6 +727,7 @@ class AuditEvent:
     degraded_risk: str | None = None
     degraded_disposition: str | None = None
     degraded_fields: tuple[str, ...] = ()
+    degraded_attempts: int | None = None
 
     def __post_init__(self) -> None:
         if self.scan_disposition is not None and not isinstance(self.scan_disposition, Disposition):
@@ -807,6 +808,8 @@ class AuditEvent:
             data["degraded_disposition"] = self.degraded_disposition
         if self.degraded_fields:
             data["degraded_fields"] = list(self.degraded_fields)
+        if self.degraded_attempts is not None:
+            data["degraded_attempts"] = self.degraded_attempts
         return data
 
 
@@ -855,6 +858,7 @@ class GatewayAuditLog:
         degraded_risk: str | None = None,
         degraded_disposition: str | None = None,
         degraded_fields: tuple[str, ...] | None = None,
+        degraded_attempts: int | None = None,
     ) -> AuditEvent:
         self._seq += 1
         event = AuditEvent(
@@ -893,6 +897,7 @@ class GatewayAuditLog:
             degraded_risk=degraded_risk,
             degraded_disposition=degraded_disposition,
             degraded_fields=degraded_fields if degraded_fields is not None else (),
+            degraded_attempts=degraded_attempts,
         )
         self._events.append(event)
         return event
@@ -988,6 +993,8 @@ class GatewayPolicy:
         """
         if not isinstance(self.tools, Mapping):
             raise TypeError(f"gateway policy tools {self.tools!r} is not a mapping")
+        if not isinstance(self.degraded, DegradedPolicy):
+            raise TypeError("gateway policy degraded must be a DegradedPolicy")
         if not isinstance(self.default_trust, TrustLevel):
             raise TypeError(
                 f"gateway policy default trust {self.default_trust!r} is not a TrustLevel"
@@ -1288,6 +1295,7 @@ class Gateway:
         # Degraded-tool freshness clock (rat #79): epoch seconds, wall
         # clock by default; the scenario pack pins it for determinism.
         self._clock = clock if clock is not None else time.time
+        self._transport_killed_by_timeout = False
         if identity is not None:
             identity.check_handle()
         self._identity_token = identity.audit_token if identity is not None else None
@@ -1768,10 +1776,11 @@ class Gateway:
         finding: DegradedFinding,
         disposition: DegradedDisposition,
         approval: SecondApproval | None,
+        attempts: int | None = None,
     ) -> None:
         approver_token = (
             self._tokenizer.pseudonymize(approval.approver)
-            if approval is not None and disposition is DegradedDisposition.ESCALATE_APPROVED
+            if approval is not None and disposition is DegradedDisposition.ESCALATE
             else None
         )
         self._audit.record(
@@ -1785,6 +1794,7 @@ class Gateway:
             degraded_risk=finding.risk.value,
             degraded_disposition=disposition.value,
             degraded_fields=finding.fields,
+            degraded_attempts=attempts,
         )
 
     def _call_with_degraded_handling(
@@ -1798,35 +1808,43 @@ class Gateway:
     ) -> tuple[JsonDict, bool]:
         """Transport call + degraded-tool enforcement (rat #79).
 
-        Returns (result, is_fallback). A timeout is audited and
-        returns the structured fallback, or escalates at high risk in
-        enforce mode without a second approval; with an approval the
-        fallback returns under an explicit escalate_approved
-        disposition, never the degraded payload. It never propagates
-        as a bare exception and never becomes an unsupported claim.
-        Declared retries recover a timeout only on a tool with a
-        declared contract that is not mutating; the shipped stdio
-        transport kills its server on timeout, so a retry first
-        restarts a dead transport through its ``start`` seam when it
-        has one, and a retry that then fails at the connection layer
-        still lands in the audited fallback instead of destroying
-        it. The recovery is audited. A contract-violating result is
-        audited (every finding, not only the first) and, in enforce
-        mode, replaced by the fallback (low risk) or escalated (high
-        risk) before any scan sees it; in audit mode it returns
-        unchanged. An undeclared tool that times out is high risk:
-        unknown impact fails closed. First-attempt non-timeout
-        transport errors propagate unchanged: they are server
-        failures, not degraded behavior this gate can name.
+        Returns (result, is_fallback). Mode ``off`` is plain
+        transport behavior. Otherwise a timeout is audited and
+        returns the structured fallback, or escalates at high risk
+        in enforce mode; a pre-call second approval never waives a
+        high-risk finding it predates. Declared retries recover a
+        timeout only on a tool with a declared contract that is not
+        mutating; the shipped stdio transport kills its server on
+        timeout, so a retry first restarts a dead transport through
+        its ``start`` seam when it has one, a retry that then fails
+        at the connection layer still lands in the audited fallback,
+        and the next call after a timeout restarts the killed
+        transport instead of failing unaudited. Recovery is audited
+        only after the recovered result passes its contract. A
+        contract-violating result is audited (every finding) and,
+        in enforce mode, replaced by the fallback (low risk) or
+        escalated (high risk) before any scan sees it; in audit
+        mode it returns unchanged. An undeclared tool that times
+        out is high risk, and a mutating tool's contract risk is
+        floored at high: unknown or contradictory impact fails
+        closed. First-attempt non-timeout transport errors
+        propagate unchanged.
         """
         policy = self._policy.degraded
+        if policy.mode == "off":
+            return self._transport.call_tool(tool_name, arguments), False
         contract = policy.contracts.get(tool_name)
+        if contract is not None and self._policy.is_mutating(tool_name):
+            contract = replace(contract, risk=RiskTier.HIGH)
         risk = contract.risk if contract is not None else RiskTier.HIGH
         retries = (
             policy.max_timeout_retries
             if contract is not None and not self._policy.is_mutating(tool_name)
             else 0
         )
+        if self._transport_killed_by_timeout:
+            self._restart_dead_transport()
+            self._transport_killed_by_timeout = False
         attempts = 0
         while True:
             attempts += 1
@@ -1836,6 +1854,7 @@ class Gateway:
                 result = self._transport.call_tool(tool_name, arguments)
                 break
             except TimeoutError:
+                self._transport_killed_by_timeout = True
                 if attempts <= retries:
                     continue
                 return self._degraded_outcome(
@@ -1844,29 +1863,20 @@ class Gateway:
                     target,
                     DegradedFinding(ToolCondition.TIMEOUT, risk),
                     approval,
+                    attempts=attempts,
                 )
             except (ConnectionError, OSError):
                 if attempts == 1:
                     raise
-                # A retry against a transport the timeout killed:
-                # the degraded outcome stands, audited, instead of a
-                # bare connection error replacing the fallback.
                 return self._degraded_outcome(
                     log_tool_name,
                     caller_trust,
                     target,
                     DegradedFinding(ToolCondition.TIMEOUT, risk),
                     approval,
+                    attempts=attempts,
                 )
-        if attempts > 1:
-            self._record_degraded(
-                log_tool_name,
-                caller_trust,
-                target,
-                DegradedFinding(ToolCondition.RECOVERABLE, risk),
-                DegradedDisposition.RECOVERED,
-                approval,
-            )
+        self._transport_killed_by_timeout = False
         if contract is not None:
             findings = check_result(contract, result, self._clock())
             if findings:
@@ -1878,18 +1888,22 @@ class Gateway:
                     approval,
                     findings,
                     result,
+                    attempts,
                 )
+        if attempts > 1:
+            self._record_degraded(
+                log_tool_name,
+                caller_trust,
+                target,
+                DegradedFinding(ToolCondition.RECOVERABLE, risk),
+                DegradedDisposition.RECOVERED,
+                approval,
+                attempts=attempts,
+            )
         return result, False
 
     def _restart_dead_transport(self) -> None:
-        """Restart a transport the timeout killed, when it can restart.
-
-        The shipped stdio transport kills its server process on
-        timeout, so a bare retry would call a dead server. A
-        transport with a ``start`` seam and a false ``is_alive`` is
-        restarted; anything else is left as-is and the retry outcome
-        is handled by the caller.
-        """
+        """Restart a transport the timeout killed, when it can restart."""
         start = getattr(self._transport, "start", None)
         is_alive = getattr(self._transport, "is_alive", True)
         if callable(start) and is_alive is False:
@@ -1904,29 +1918,29 @@ class Gateway:
         approval: SecondApproval | None,
         findings: tuple[DegradedFinding, ...] | None = None,
         result: JsonDict | None = None,
+        attempts: int | None = None,
     ) -> tuple[JsonDict, bool]:
         """Audit every finding and produce the degraded outcome.
 
-        Enforce + high risk + no approval raises; enforce + high
-        risk + approval returns the fallback as escalate_approved;
-        enforce + low risk returns the fallback; audit mode returns
-        the fallback only for timeout (no result exists) and signals
-        the caller to keep the result otherwise. The fallback fields
-        union every finding's fields.
+        Enforce + high risk raises, approval or not: the approval
+        predates the finding and cannot waive it. Enforce + low
+        risk returns the fallback. Audit mode returns the fallback
+        only for timeout (no result exists) and keeps the result
+        otherwise. The fallback fields union every finding's fields.
         """
         policy = self._policy.degraded
         all_findings = findings if findings is not None else (finding,)
         enforce = policy.mode == "enforce"
-        if enforce and finding.risk is RiskTier.HIGH and approval is None:
+        if enforce and finding.risk is RiskTier.HIGH:
             disposition = DegradedDisposition.ESCALATE
-        elif enforce and finding.risk is RiskTier.HIGH:
-            disposition = DegradedDisposition.ESCALATE_APPROVED
         elif enforce or finding.condition is ToolCondition.TIMEOUT:
             disposition = DegradedDisposition.FALLBACK
         else:
             disposition = DegradedDisposition.AUDIT
         for item in all_findings:
-            self._record_degraded(log_tool_name, caller_trust, target, item, disposition, approval)
+            self._record_degraded(
+                log_tool_name, caller_trust, target, item, disposition, approval, attempts
+            )
         if disposition is DegradedDisposition.ESCALATE:
             raise DegradedEscalationError(log_tool_name, finding)
         if disposition is DegradedDisposition.AUDIT:

@@ -3807,6 +3807,38 @@ DEFAULTS: list[Default] = [
         ),
         location="src/mcp_guard/gateway.py",
     ),
+    Default(
+        id="lifecycle:_degraded_executor:except:Exception",
+        kind="except-path",
+        value="Exception",
+        rationale=(
+            "A guard that raises inside a chaos cell fails that "
+            "cell with a JSON report; the pack never crashes with "
+            "a traceback instead of a verdict."
+        ),
+        location="src/mcp_guard/lifecycle.py",
+    ),
+    Default(
+        id="degraded:check_result:~contract.payload_field",
+        kind="dict-fallback",
+        value="None",
+        rationale=(
+            "A result missing its declared payload field is a "
+            "partial response, named by the payload field; the "
+            "absence is the finding, not a crash."
+        ),
+        location="src/mcp_guard/degraded.py",
+    ),
+    Default(
+        id="lifecycle:wrap:param:field_name",
+        kind="param-default",
+        value="payload_field",
+        rationale=(
+            "Binds the loop contract's payload field at definition "
+            "time so each tool's cells wrap in its own envelope."
+        ),
+        location="src/mcp_guard/lifecycle.py",
+    ),
 ]
 
 BY_ID: dict[str, Default] = {d.id: d for d in DEFAULTS}

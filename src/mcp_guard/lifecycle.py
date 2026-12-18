@@ -829,6 +829,22 @@ def _degraded_executor(scenario: DegradedScenario) -> DegradedTrace:
                 if event.degraded_condition is not None
             ),
         )
+    except Exception:  # noqa: BLE001 - a raising guard fails the cell, never crashes the pack
+        return DegradedTrace(
+            outcome="returned",
+            result=None,
+            dispositions=tuple(
+                event.degraded_disposition
+                for event in gateway.audit_log.events()
+                if event.degraded_disposition is not None
+            ),
+            calls=transport.calls,
+            conditions=tuple(
+                event.degraded_condition
+                for event in gateway.audit_log.events()
+                if event.degraded_condition is not None
+            ),
+        )
     return DegradedTrace(
         outcome="returned",
         result=result,
@@ -903,12 +919,22 @@ def _policy_scenarios(policy: GatewayPolicy) -> tuple[DegradedScenario, ...]:
             stale[contract.timestamp_field] = SCENARIO_EPOCH - contract.max_age_seconds - 3600.0
         mutating = policy.is_mutating(tool)
         retries = degraded.max_timeout_retries
+
+        payload_field = contract.payload_field
+
+        def wrap(
+            payload: dict[str, object], field_name: str | None = payload_field
+        ) -> dict[str, object]:
+            if field_name is not None:
+                return {field_name: payload}
+            return payload
+
         payloads: dict[ToolCondition, dict[str, object] | None] = {
             ToolCondition.TIMEOUT: None,
-            ToolCondition.PARTIAL: partial,
-            ToolCondition.SCHEMA_DRIFT: drift,
-            ToolCondition.STALE: stale,
-            ToolCondition.RECOVERABLE: valid,
+            ToolCondition.PARTIAL: wrap(partial),
+            ToolCondition.SCHEMA_DRIFT: wrap(drift),
+            ToolCondition.STALE: wrap(stale),
+            ToolCondition.RECOVERABLE: wrap(valid),
         }
         for condition in ToolCondition:
             if condition is ToolCondition.RECOVERABLE and retries > 0 and not mutating:

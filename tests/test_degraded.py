@@ -137,16 +137,16 @@ class TestGatewayEnforcement:
             gateway.call_tool("stock_lookup", {})
         assert _degraded_events(gateway)[0]["degraded_disposition"] == "escalate"
 
-    def test_timeout_high_with_approval_returns_fallback(self) -> None:
+    def test_pre_call_approval_never_waives_high_risk_finding(self) -> None:
         gateway = _gateway(_Transport([None]), contract=CONTRACT_HIGH)
-        result = gateway.call_tool(
-            "stock_lookup",
-            {},
-            approval=SecondApproval(approver="second", reason="reviewed"),
-        )
-        assert "mcp_guard_degraded" in result
+        with pytest.raises(DegradedEscalationError):
+            gateway.call_tool(
+                "stock_lookup",
+                {},
+                approval=SecondApproval(approver="second", reason="reviewed"),
+            )
         event = _degraded_events(gateway)[0]
-        assert event["degraded_disposition"] == "escalate_approved"
+        assert event["degraded_disposition"] == "escalate"
         assert event["approver"] != "second"
 
     def test_partial_high_escalates_never_silently_filled(self) -> None:
@@ -188,15 +188,15 @@ class TestGatewayEnforcement:
     def test_mutating_tool_never_retried(self) -> None:
         transport = _Transport([None, {"stock": 3, "observed_at": EPOCH}])
         gateway = _gateway(transport, contract=CONTRACT_HIGH, retries=1, mutating=True)
-        result = gateway.call_tool(
-            "stock_lookup",
-            {},
-            caller_trust=TrustLevel.HIGH,
-            approval=SecondApproval(approver="second", reason="reviewed"),
-        )
-        # Approval lets the fallback through, but the mutating call
-        # was sent exactly once: no retry, no double-apply.
-        assert "mcp_guard_degraded" in result
+        with pytest.raises(DegradedEscalationError):
+            gateway.call_tool(
+                "stock_lookup",
+                {},
+                caller_trust=TrustLevel.HIGH,
+                approval=SecondApproval(approver="second", reason="reviewed"),
+            )
+        # The mutating call was sent exactly once: no retry, no
+        # double-apply, and approval does not waive the finding.
         assert transport.calls == 1
 
     def test_non_timeout_error_propagates(self) -> None:
@@ -326,7 +326,7 @@ class TestFixForward:
         assert {e["degraded_condition"] for e in events} == {"schema_drift", "partial"}
         marker = result["mcp_guard_degraded"]
         assert isinstance(marker, dict)
-        assert set(marker["fields"]) == {"stock", "extra", "observed_at"}
+        assert set(marker["fields"]) == {"stock", "<unknown-field>", "observed_at"}
 
     def test_policy_pack_gates_deployed_configuration(self) -> None:
         from mcp_guard.lifecycle import run_degraded_pack
@@ -361,6 +361,40 @@ class TestFixForward:
             main(["degraded", "--policy", str(policy_file)])
         assert excinfo.value.code == 1
         assert "coverage unproven" in capsys.readouterr().out
+
+    def test_unknown_keys_never_recorded_verbatim(self) -> None:
+        gateway = _gateway(_Transport([{"stock": 3, "observed_at": EPOCH, "alice@example.com": 1}]))
+        result = gateway.call_tool("stock_lookup", {})
+        assert "alice@example.com" not in str(result)
+        assert "alice@example.com" not in str(_degraded_events(gateway))
+
+    def test_off_mode_restores_plain_transport(self) -> None:
+        policy = GatewayPolicy(degraded=DegradedPolicy(mode="off"))
+        gateway = Gateway(_Transport([None]), policy, clock=lambda: EPOCH)
+        with pytest.raises(TimeoutError):
+            gateway.call_tool("stock_lookup", {})
+
+    def test_payload_field_envelope_contract(self) -> None:
+        contract = ResultContract(
+            risk=RiskTier.LOW,
+            required_fields=(FieldSpec("stock", FieldType.INTEGER),),
+            payload_field="structuredContent",
+        )
+        findings = check_result(contract, {"content": []}, EPOCH)
+        assert findings[0].condition is ToolCondition.PARTIAL
+        assert check_result(contract, {"structuredContent": {"stock": 3}}, EPOCH) == ()
+
+    def test_typo_policy_keys_fail_closed(self) -> None:
+        with pytest.raises(ValueError):
+            DegradedPolicy.from_mapping({"contract": {}})
+        with pytest.raises(ValueError):
+            DegradedPolicy.from_mapping(
+                {"contracts": {"t": {"required_field": {"stock": "integer"}}}}
+            )
+
+    def test_padded_contract_name_normalized(self) -> None:
+        policy = DegradedPolicy(contracts={" stock_lookup ": CONTRACT_LOW})
+        assert "stock_lookup" in policy.contracts
 
 
 class TestPolicyParsing:
