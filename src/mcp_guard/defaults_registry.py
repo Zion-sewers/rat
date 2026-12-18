@@ -3743,7 +3743,7 @@ DEFAULTS: list[Default] = [
         kind="dict-fallback",
         value="None",
         rationale=(
-            "A tool without a schema skips the field check: absence of a declared schema is not proof the field is wrong, and the tool-existence check still applies."
+            "A bound tool without a schema resolves to absence and validation refuses: absence of a declared schema is not evidence the credential field is declared, so injection fails closed."
         ),
         location="src/mcp_guard/mediation.py",
     ),
@@ -3761,7 +3761,7 @@ DEFAULTS: list[Default] = [
         kind="dict-fallback",
         value="None",
         rationale=(
-            "A schema without properties skips the field check for the same reason as a missing schema; declared properties are checked exactly."
+            "A schema without properties resolves to absence and validation refuses for the same reason as a missing schema; declared properties are checked exactly."
         ),
         location="src/mcp_guard/mediation.py",
     ),
