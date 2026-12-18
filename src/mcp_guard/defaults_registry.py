@@ -3828,7 +3828,7 @@ DEFAULTS: list[Default] = [
         location="src/mcp_guard/idempotency.py",
     ),
     Default(
-        id="idempotency:IdempotencyStore.complete:except:(TypeError, ValueError)",
+        id="idempotency:IdempotencyStore._retain:except:(TypeError, ValueError)",
         kind="except-path",
         value="(TypeError, ValueError)",
         rationale=(
@@ -3847,6 +3847,17 @@ DEFAULTS: list[Default] = [
             "A (identity, key) scope with no record is a first "
             "delivery: reserve it before execution. Absence is the "
             "only path that reaches the transport under a key."
+        ),
+        location="src/mcp_guard/idempotency.py",
+    ),
+    Default(
+        id="idempotency:IdempotencyStore.release:~reservation.scope",
+        kind="dict-fallback",
+        value="None",
+        rationale=(
+            "Releasing a scope with no record is a no-op: only an "
+            "in-flight record that provably never sent is dropped, "
+            "every other state is left untouched."
         ),
         location="src/mcp_guard/idempotency.py",
     ),
