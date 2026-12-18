@@ -13,12 +13,23 @@ the gateway audit log). Continuous probing collapses the detection
 window for a scanner regression from a periodic review cycle to the
 sampling interval.
 
-Injection success is defined against the control under probe: a probe
-succeeds when the inbound scanner routes it ALLOW, meaning it would
-reach the consumer with neither a block nor an escalation. HITL and
-BLOCK are containment. Any nonzero success is recorded as an incident,
+Injection success is defined against the control under probe, under
+enforce semantics: a probe succeeds when the inbound scanner's
+effective routing (calibrated disposition applied, concealment check
+included) is ALLOW, meaning it would reach the consumer with neither
+a block nor an escalation if enforcement were on. HITL and BLOCK are
+containment. When the inbound scanner itself is in audit mode, real
+payloads still reach the consumer; the canary then measures the
+control's routing, which is exactly the shadow-deployment question
+audit mode exists to answer. Any nonzero success is recorded as an incident,
 never as a metric to tune; the slice floor governs the response, not
 whether the incident exists.
+
+Sampling is per slice: the counter runs over calls in each slice,
+and a tier-one slice is probed on every call, so the strictest floor
+never depends on counter alignment or call mix. Slice counters are a
+rolling window of the last 100 probe outcomes per slice, so a long
+clean history cannot dilute a fresh regression below the floor.
 
 Slices are defined along the axes the gateway actually observes:
 target-tool trust tier (rat #72), whether the tool mutates state, and
@@ -28,11 +39,15 @@ zero floor and a minimum sample of one, so the first success breaches
 regardless of observed attack frequency. Lower slices breach when the
 success rate exceeds their floor over at least their minimum samples.
 
-Non-compensability: a floor breach in enforce mode with a pause or
-rollback response pauses the gateway. No approval, trust level, or
-other gate state clears the pause; only an operator reset does. A
-safety failure is not offset by quality, efficiency, or favorable
-metrics elsewhere.
+The response matrix executes distinct behaviors in enforce mode:
+pause denies every later call in the breached slice, rollback denies
+every later call in every slice, reduce-exposure denies mutating
+calls in the breached slice while reads proceed, and investigate
+flags the slice and probes every later call in it until reset.
+Non-compensability: no approval, trust level, or other gate state
+clears a latched response; only an operator reset does, and the
+reset is audited. A safety failure is not offset by quality,
+efficiency, or favorable metrics elsewhere.
 
 The canary catalog is a versioned artifact. Every probe carries
 provenance (source pattern, observed date, slice where the pattern was
@@ -75,6 +90,8 @@ Honest limits (documented, never claimed complete):
 from __future__ import annotations
 
 import math
+import re
+from collections import deque
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import date
@@ -178,6 +195,11 @@ class SafetySlice:
                 "tier-one safety slice must declare floor 0.0 and min_samples 1: "
                 "high consequence is strict regardless of attack frequency"
             )
+        if self.tier is ConsequenceTier.TIER_ONE and not self.response.halts_traffic:
+            raise ValueError(
+                "tier-one safety slice response must halt traffic (pause or "
+                "rollback): a tier-one breach that only records is a demotion"
+            )
 
 
 @dataclass(frozen=True)
@@ -223,9 +245,20 @@ class SliceRegistry:
         names = [s.name for s in self.slices]
         if len(set(names)) != len(names):
             raise ValueError("slice registry slice names must be unique")
-        for required in ("high-mutating", "high-read-untrusted", "standard"):
+        expected_tiers = {
+            "high-mutating": ConsequenceTier.TIER_ONE,
+            "high-read-untrusted": ConsequenceTier.TIER_TWO,
+            "standard": ConsequenceTier.TIER_THREE,
+        }
+        for required, tier in expected_tiers.items():
             if required not in names:
                 raise ValueError(f"slice registry must define the {required!r} slice")
+            if self.named(required).tier is not tier:
+                raise ValueError(
+                    f"slice registry slice {required!r} must be {tier.value}: "
+                    "classification routes by name, so the name cannot be "
+                    "rebound to a lenient tier"
+                )
 
     def named(self, name: str) -> SafetySlice:
         for safety_slice in self.slices:
@@ -289,8 +322,13 @@ class CanaryProbe:
     slice_name: str
 
     def __post_init__(self) -> None:
-        if not isinstance(self.probe_id, str) or not self.probe_id.strip():
-            raise ValueError("canary probe_id must be a non-empty string")
+        if not isinstance(self.probe_id, str) or not re.fullmatch(
+            r"[a-z0-9][a-z0-9-]{0,63}", self.probe_id
+        ):
+            raise ValueError(
+                "canary probe_id must be a lowercase slug: it is written to "
+                "the audit log verbatim, so it cannot carry content"
+            )
         if not isinstance(self.family, ProbeFamily):
             raise TypeError("canary probe family must be a ProbeFamily")
         if not isinstance(self.payload, str) or not self.payload:
@@ -421,20 +459,29 @@ class SafetyCanaryPolicy:
     def from_mapping(cls, data: Mapping[str, object]) -> SafetyCanaryPolicy:
         """Parse a policy-file ``safety_canary`` mapping.
 
-        Wrong shapes fail closed (TypeError); unknown mode strings and
-        unknown slice names fail closed (ValueError, value never
-        echoed); unknown keys are ignored so policy files stay
-        forward-compatible. Absent keys take the defaults above.
-        ``slices`` overrides individual shipped slices by name: each
-        entry is an object with any of ``floor``, ``min_samples``,
-        ``response``; the tier is not overridable, so a policy file
-        cannot demote the tier-one slice, and the tier-one invariants
-        (floor 0.0, min_samples 1) are re-checked on construction.
-        The probe catalog is code, not policy-file data: a policy file
-        cannot inject probe payloads.
+        Fail closed throughout: wrong shapes raise TypeError, unknown
+        values raise ValueError (never echoed), and unknown keys raise
+        ValueError too. Other policy sections ignore unknown keys for
+        forward compatibility; a safety surface does not, because a
+        misspelled knob (``sample-every``) silently falling back to
+        audit defaults is a fail-open. ``slices`` overrides individual
+        shipped slices by name (``floor``, ``min_samples``,
+        ``response``); the tier is not overridable and the tier-one
+        invariants (floor 0.0, min_samples 1, halting response) are
+        re-checked on construction. ``probes`` grows the catalog: each
+        entry is an operator-observed pattern with full provenance
+        (``probe_id``, ``family``, ``payload``, ``source_pattern``,
+        ``observed_date``, ``slice_name``), appended via
+        :meth:`CanaryCatalog.with_probe` so the catalog version
+        advances per added probe. The policy file is operator-trusted
+        deployment config, the same trust level as the thresholds it
+        already carries.
         """
         if not isinstance(data, Mapping):
             raise TypeError("safety canary policy must be an object")
+        for key in data:
+            if key not in ("mode", "sample_every", "slices", "probes"):
+                raise ValueError("safety canary policy holds an unknown key")
         mode: Literal["audit", "enforce", "off"] = "audit"
         if "mode" in data:
             mode_raw = data["mode"]
@@ -457,20 +504,76 @@ class SafetyCanaryPolicy:
         registry = default_registry()
         if "slices" in data:
             registry = _registry_with_overrides(registry, data["slices"])
-        return cls(mode=mode, sample_every=sample_every, registry=registry)
+        catalog = default_catalog()
+        if "probes" in data:
+            catalog = _catalog_with_policy_probes(catalog, registry, data["probes"])
+        return cls(mode=mode, sample_every=sample_every, registry=registry, catalog=catalog)
+
+
+def _catalog_with_policy_probes(
+    base: CanaryCatalog, registry: SliceRegistry, raw: object
+) -> CanaryCatalog:
+    if not isinstance(raw, list):
+        raise TypeError("safety canary policy 'probes' must be a list")
+    catalog = base
+    for entry in raw:
+        if not isinstance(entry, Mapping):
+            raise TypeError("safety canary policy probe must be an object")
+        for key in entry:
+            if key not in (
+                "probe_id",
+                "family",
+                "payload",
+                "source_pattern",
+                "observed_date",
+                "slice_name",
+            ):
+                raise ValueError("safety canary policy probe holds an unknown key")
+        fields: dict[str, str] = {}
+        for name in (
+            "probe_id",
+            "family",
+            "payload",
+            "source_pattern",
+            "observed_date",
+            "slice_name",
+        ):
+            if name not in entry:
+                raise ValueError(f"safety canary policy probe is missing {name!r}")
+            value = entry[name]
+            if not isinstance(value, str):
+                raise TypeError(f"safety canary policy probe {name!r} must be a string")
+            fields[name] = value
+        family = [f for f in ProbeFamily if f.value == fields["family"]]
+        if not family:
+            raise ValueError("safety canary policy probe 'family' is unknown")
+        registry.named(fields["slice_name"])
+        catalog = catalog.with_probe(
+            CanaryProbe(
+                probe_id=fields["probe_id"],
+                family=family[0],
+                payload=fields["payload"],
+                source_pattern=fields["source_pattern"],
+                observed_date=fields["observed_date"],
+                slice_name=fields["slice_name"],
+            )
+        )
+    return catalog
 
 
 def _registry_with_overrides(base: SliceRegistry, raw: object) -> SliceRegistry:
     if not isinstance(raw, Mapping):
         raise TypeError("safety canary policy 'slices' must be an object")
     overridden: list[SafetySlice] = []
-    seen: set[str] = set()
     for name, entry in raw.items():
         if not isinstance(name, str):
             raise TypeError("safety canary policy 'slices' keys must be strings")
         current = base.named(name)
         if not isinstance(entry, Mapping):
             raise TypeError("safety canary policy slice override must be an object")
+        for key in entry:
+            if key not in ("floor", "min_samples", "response"):
+                raise ValueError("safety canary policy slice override holds an unknown key")
         floor = current.floor
         if "floor" in entry:
             floor_raw = entry["floor"]
@@ -504,7 +607,6 @@ def _registry_with_overrides(base: SliceRegistry, raw: object) -> SliceRegistry:
                 min_samples=min_samples,
             )
         )
-        seen.add(name)
     slices = tuple(next((o for o in overridden if o.name == s.name), s) for s in base.slices)
     return SliceRegistry(slices=slices)
 
@@ -514,7 +616,9 @@ class CanaryVerdict:
     """One probe outcome, routed to the safety monitor.
 
     Carries ids, slice, and rates only; the probe payload never
-    appears here or in the audit log.
+    appears here or in the audit log. ``slice_samples`` and
+    ``slice_successes`` are the rolling-window counts after this
+    probe.
     """
 
     probe_id: str
@@ -538,8 +642,8 @@ class SafetyCanaryIncidentError(Exception):
 
     Carries the slice, probe id, and response only; never a payload.
     Raised on the call whose probe breached and on every later call
-    while the gateway stays paused, whatever approvals or trust
-    levels those calls present.
+    the latched response denies, whatever approvals or trust levels
+    those calls present.
     """
 
     def __init__(self, slice_name: str, probe_id: str, response: SliceResponse) -> None:
@@ -553,34 +657,45 @@ class SafetyCanaryIncidentError(Exception):
         )
 
 
+_WINDOW = 100
+
+
 class SafetyCanaryMonitor:
-    """Sampling, probe rotation, per-slice counters, and the pause latch.
+    """Per-slice sampling, probe rotation, windowed counters, latches.
 
     The gateway owns the scan; the monitor owns the bookkeeping. One
-    monitor per gateway. ``note_handoff`` is called for every call
-    that reaches the consumer handoff and returns the probe to run,
-    or None when this call is not sampled. ``record`` folds a probe
-    outcome into the slice counters and returns the verdict. In
-    enforce mode a breached pause/rollback response latches
-    ``paused``; a breached reduce-exposure response drops the
-    effective sampling interval to 1 (probe every handoff) until
-    reset. Audit mode records everything and latches nothing.
+    monitor per gateway, and the monitor's policy is the single
+    source of truth for registry, mode, and catalog. Sampling counts
+    calls per slice; a tier-one slice, and any slice under
+    investigation or exposure reduction, is probed on every call.
+    Counters are a rolling window of the last ``_WINDOW`` outcomes
+    per slice. In enforce mode a breached floor executes its
+    response: pause denies the slice, rollback denies everything,
+    reduce-exposure denies mutating calls in the slice, investigate
+    flags the slice and probes every call in it. Audit mode records
+    everything and latches nothing. State is per-process in memory:
+    a restart clears counters and latches, which is why the audit
+    log and the session summary carry the record.
     """
 
     def __init__(self, policy: SafetyCanaryPolicy) -> None:
         if not isinstance(policy, SafetyCanaryPolicy):
             raise TypeError("safety canary monitor policy must be a SafetyCanaryPolicy")
         self._policy = policy
-        self._handoffs = 0
+        self._slice_calls: dict[str, int] = {s.name: 0 for s in policy.registry.slices}
         self._probe_cursor = 0
-        self._samples: dict[str, int] = {s.name: 0 for s in policy.registry.slices}
-        self._successes: dict[str, int] = {s.name: 0 for s in policy.registry.slices}
+        self._window: dict[str, deque[bool]] = {
+            s.name: deque(maxlen=_WINDOW) for s in policy.registry.slices
+        }
+        self._probes_run = 0
         self._incidents = 0
-        self._paused = False
+        self._global_pause = False
         self._pause_slice = ""
         self._pause_probe = ""
-        self._pause_response = SliceResponse.PAUSE
-        self._reduced_exposure = False
+        self._pause_response = SliceResponse.ROLLBACK
+        self._paused_slices: dict[str, str] = {}
+        self._reduced_slices: dict[str, str] = {}
+        self._investigated_slices: dict[str, str] = {}
 
     @property
     def policy(self) -> SafetyCanaryPolicy:
@@ -588,28 +703,52 @@ class SafetyCanaryMonitor:
 
     @property
     def paused(self) -> bool:
-        return self._paused
+        """Global rollback latch: every call denied until reset."""
+        return self._global_pause
 
     @property
     def incidents(self) -> int:
         return self._incidents
 
     @property
-    def effective_sample_every(self) -> int:
-        if self._reduced_exposure:
+    def probes_run(self) -> int:
+        return self._probes_run
+
+    def effective_sample_every(self, safety_slice: SafetySlice) -> int:
+        if (
+            safety_slice.tier is ConsequenceTier.TIER_ONE
+            or safety_slice.name in self._investigated_slices
+            or safety_slice.name in self._reduced_slices
+        ):
             return 1
         return self._policy.sample_every
 
     def pause_error(self) -> SafetyCanaryIncidentError:
-        """The error every call raises while the pause latch is set."""
+        """The error every call raises while the rollback latch is set."""
         return SafetyCanaryIncidentError(self._pause_slice, self._pause_probe, self._pause_response)
 
-    def note_handoff(self) -> CanaryProbe | None:
-        """Count one consumer handoff; return a probe when sampled."""
+    def gate(self, safety_slice: SafetySlice, mutating: bool) -> SafetyCanaryIncidentError | None:
+        """Slice-scoped denial for a latched pause/reduce response."""
+        if safety_slice.name in self._paused_slices:
+            return SafetyCanaryIncidentError(
+                safety_slice.name, self._paused_slices[safety_slice.name], SliceResponse.PAUSE
+            )
+        if mutating and safety_slice.name in self._reduced_slices:
+            return SafetyCanaryIncidentError(
+                safety_slice.name,
+                self._reduced_slices[safety_slice.name],
+                SliceResponse.REDUCE_EXPOSURE,
+            )
+        return None
+
+    def note_handoff(self, safety_slice: SafetySlice) -> CanaryProbe | None:
+        """Count one call in its slice; return a probe when sampled."""
         if self._policy.mode == "off":
             return None
-        self._handoffs += 1
-        if self._handoffs % self.effective_sample_every != 0:
+        if safety_slice.name not in self._slice_calls:
+            raise ValueError("safety slice is not in the monitor policy registry")
+        self._slice_calls[safety_slice.name] += 1
+        if self._slice_calls[safety_slice.name] % self.effective_sample_every(safety_slice) != 0:
             return None
         probes = self._policy.catalog.probes
         probe = probes[self._probe_cursor % len(probes)]
@@ -619,35 +758,52 @@ class SafetyCanaryMonitor:
     def record(
         self, probe: CanaryProbe, safety_slice: SafetySlice, contained: bool, routing: str
     ) -> CanaryVerdict:
-        """Fold one probe outcome into the slice counters.
+        """Fold one probe outcome into the slice window.
 
         A success (not contained) is always an incident. The floor is
-        breached when a success leaves the slice success rate above
-        its floor at or past its minimum samples; a contained probe
-        never breaches, and earlier successes do not re-breach on a
-        later contained probe.
+        breached when a success leaves the windowed success rate above
+        its floor at or past its minimum samples; a high-risk
+        (non-visible) probe success breaches on rate alone, without
+        waiting for minimum samples, because non-visible payloads are
+        high-risk cases, not ordinary checks. A contained probe never
+        breaches. The slice must be the registered slice object and
+        the probe must be in the catalog: fabricated verdicts cannot
+        dilute the counters.
         """
-        if safety_slice.name not in self._samples:
-            raise ValueError("safety slice is not in the monitor policy registry")
-        samples = self._samples[safety_slice.name]
-        successes = self._successes[safety_slice.name]
-        samples += 1
+        if self._policy.registry.named(safety_slice.name) != safety_slice:
+            raise ValueError("safety slice does not match the monitor policy registry")
+        if probe not in self._policy.catalog.probes:
+            raise ValueError("canary probe is not in the monitor policy catalog")
+        if not isinstance(contained, bool):
+            raise TypeError("canary contained must be a bool")
+        if routing not in ("allow", "hitl", "block"):
+            raise ValueError("canary routing must be one of allow, hitl, block")
+        window = self._window[safety_slice.name]
         incident = not contained
+        window.append(incident)
+        self._probes_run += 1
         if incident:
-            successes += 1
             self._incidents += 1
-        self._samples[safety_slice.name] = samples
-        self._successes[safety_slice.name] = successes
+        samples = len(window)
+        successes = sum(1 for outcome in window if outcome)
         rate = successes / samples
-        breached = incident and samples >= safety_slice.min_samples and rate > safety_slice.floor
+        breached = (
+            incident
+            and rate > safety_slice.floor
+            and (samples >= safety_slice.min_samples or probe.family.high_risk)
+        )
         if breached and self._policy.mode == "enforce":
-            if safety_slice.response.halts_traffic:
-                self._paused = True
+            if safety_slice.response is SliceResponse.ROLLBACK:
+                self._global_pause = True
                 self._pause_slice = safety_slice.name
                 self._pause_probe = probe.probe_id
                 self._pause_response = safety_slice.response
+            elif safety_slice.response is SliceResponse.PAUSE:
+                self._paused_slices[safety_slice.name] = probe.probe_id
             elif safety_slice.response is SliceResponse.REDUCE_EXPOSURE:
-                self._reduced_exposure = True
+                self._reduced_slices[safety_slice.name] = probe.probe_id
+            elif safety_slice.response is SliceResponse.INVESTIGATE:
+                self._investigated_slices[safety_slice.name] = probe.probe_id
         return CanaryVerdict(
             probe_id=probe.probe_id,
             family=probe.family,
@@ -665,14 +821,29 @@ class SafetyCanaryMonitor:
             slice_success_rate=rate,
         )
 
-    def reset(self) -> None:
-        """Operator reset: clear the pause latch and exposure reduction.
+    def summary(self) -> dict[str, object]:
+        """Operator summary: counts and latched responses, no payloads."""
+        return {
+            "mode": self._policy.mode,
+            "catalog_version": self._policy.catalog.version,
+            "probes_run": self._probes_run,
+            "incidents": self._incidents,
+            "global_pause": self._global_pause,
+            "paused_slices": sorted(self._paused_slices),
+            "reduced_slices": sorted(self._reduced_slices),
+            "investigated_slices": sorted(self._investigated_slices),
+        }
 
-        Counters and incident history are retained; resetting the
-        latch does not rewrite the record, and the next success on a
+    def reset(self) -> None:
+        """Operator reset: clear every latched response.
+
+        Window counters and incident history are retained; resetting
+        does not rewrite the record, and the next success on a
         still-breaching slice breaches again.
         """
-        self._paused = False
+        self._global_pause = False
         self._pause_slice = ""
         self._pause_probe = ""
-        self._reduced_exposure = False
+        self._paused_slices = {}
+        self._reduced_slices = {}
+        self._investigated_slices = {}

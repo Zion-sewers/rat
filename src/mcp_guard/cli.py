@@ -168,7 +168,16 @@ def build_parser() -> argparse.ArgumentParser:
             '"[TRUNCATED]" by default); absent it the schema gate runs '
             "with shipped defaults — gate on, no required metadata, "
             "identity not required — until the operator declares "
-            "required_metadata or require_identity in the policy"
+            "required_metadata or require_identity in the policy. The "
+            "'safety_canary' section (rat #78) sets runtime canary "
+            'probes: {"mode": "audit"|"enforce"|"off", '
+            '"sample_every": 100, "slices": {...}, "probes": [...]} '
+            "— audit by default (probe verdicts recorded, nothing "
+            "refused), enforce executes the slice response matrix and "
+            "can halt traffic until the operator sends the stdin "
+            'control line {"canary": "reset"}; unknown keys fail '
+            "closed. The gateway_closed line carries a safety_canary "
+            "summary per server"
         ),
     )
     gateway_parser.add_argument(
@@ -676,6 +685,20 @@ def _handle_gateway_line(session: _GatewaySession, line: str) -> None:
     if not isinstance(request, dict):
         print(json.dumps({"error": "gateway request must be a JSON object"}))
         return
+    if "canary" in request:
+        # Operator control line (rat #78): {"canary": "reset"} clears
+        # latched safety-canary responses on every live gateway; each
+        # reset is audited by its gateway. Anything else is an error
+        # line, never a dead session.
+        if request["canary"] == "reset":
+            print(
+                json.dumps(
+                    {"canary": "reset", "safety_canary": session.lifecycle.reset_safety_canary()}
+                )
+            )
+        else:
+            print(json.dumps({"error": "unknown canary command"}))
+        return
     task_cmd = request.get("task")
     if task_cmd is not None:
         if task_cmd == "begin":
@@ -1098,6 +1121,7 @@ def _run_gateway(args: argparse.Namespace) -> None:
         # drops the task record, so this read must come first.
         gateway_audit: list[JsonDict] | None = None
         server_audits: dict[str, list[JsonDict]] | None = None
+        canary_summaries = lifecycle.safety_canary_summaries()
         if default_server is not None and session.task_id == "session":
             gateway_audit = lifecycle.gateway_audit_log("session", default_server).to_json()
         elif session.task_id is not None:
@@ -1131,6 +1155,8 @@ def _run_gateway(args: argparse.Namespace) -> None:
             closing["audit"] = gateway_audit
         if server_audits is not None:
             closing["server_audits"] = server_audits
+        if canary_summaries:
+            closing["safety_canary"] = cast("JsonDict", canary_summaries)
         print(json.dumps(closing))
         if teardown_failed or startup_error is not None:
             sys.exit(1)

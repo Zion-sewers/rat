@@ -652,6 +652,32 @@ class Lifecycle:
         bound = self._bound(task_id, server_name)
         return bound.gateway.annotate_tools(bound.transport.list_tools())
 
+    def safety_canary_summaries(self) -> dict[str, dict[str, object]]:
+        """Per-server safety-canary summaries for every live task (rat #78).
+
+        Keyed ``task/server``. Read-only: asking for a summary never
+        records a denial or mutates a monitor.
+        """
+        summaries: dict[str, dict[str, object]] = {}
+        for task_id, task in self._tasks.items():
+            for name, bound in task.servers.items():
+                summaries[f"{task_id}/{name}"] = bound.gateway.safety_canary_monitor.summary()
+        return summaries
+
+    def reset_safety_canary(self) -> dict[str, dict[str, object]]:
+        """Operator reset of every live gateway's canary latches (rat #78).
+
+        Each gateway audits its own reset event; returns the
+        post-reset summaries keyed ``task/server``. With no live task
+        there is nothing to reset and the result is empty, never an
+        error: the operator control line must not kill the session.
+        """
+        summaries: dict[str, dict[str, object]] = {}
+        for task_id, task in self._tasks.items():
+            for name, bound in task.servers.items():
+                summaries[f"{task_id}/{name}"] = bound.gateway.reset_safety_canary()
+        return summaries
+
     def gateway_audit_log(self, task_id: str, server_name: str) -> GatewayAuditLog:
         """The bound gateway's audit log (read view for the session owner).
 

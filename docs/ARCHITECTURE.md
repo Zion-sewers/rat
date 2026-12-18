@@ -511,13 +511,19 @@ an `intake` event is recorded on every call that reaches intake (outcome
 ok/fail + policy tag + error code + truncation flags — never values,
 never metadata values), so the normalization outcome is logged on every
 request. A `safety_canary` event (rat #78) is recorded on every sampled
-runtime canary probe and on every call halted by a latched pause: probe
-id, family, slice, outcome, response, catalog version, and slice
-success rate — never the probe payload. The gateway policy file's
+runtime canary probe, on every call halted by a latched response, and
+on every operator reset: probe id, family, slice, outcome, response,
+catalog version, high-risk flag, and slice success rate — never the
+probe payload. Sampling is per slice (tier-one calls are always
+sampled) and counters are a rolling window. The gateway policy file's
 `safety_canary` section sets the mode (`audit` default, `enforce`,
-`off`), the sampling rate (`sample_every`, default 100), and per-slice
-floor overrides; the tier-one slice (HIGH-trust mutating, floor zero)
-cannot be weakened from the policy file. Each
+`off`), the sampling rate (`sample_every`, default 100), per-slice
+floor overrides, and operator-observed catalog probes; unknown keys
+fail closed, and the tier-one slice (HIGH-trust mutating, floor zero,
+halting response) cannot be weakened from the policy file. The stdin
+control line `{"canary": "reset"}` clears latched responses (audited),
+and the `gateway_closed` line carries a per-server `safety_canary`
+summary (probes run, incidents, latched slices). Each
 event carries the tool name, caller and target trust levels, token kinds and
 counts, and the JSON-RPC request id, plus the one-way `identity` audit token
 on an identity-bound gateway (rat #70). Values never appear in any event,

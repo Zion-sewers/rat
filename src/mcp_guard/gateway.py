@@ -741,6 +741,7 @@ class AuditEvent:
     canary_response: str | None = None
     canary_catalog_version: int | None = None
     canary_success_rate: float | None = None
+    canary_high_risk: bool | None = None
 
     def __post_init__(self) -> None:
         if self.scan_disposition is not None and not isinstance(self.scan_disposition, Disposition):
@@ -749,6 +750,33 @@ class AuditEvent:
             self.scan_reasoning_verdict, bool
         ):
             raise TypeError("audit scan_reasoning_verdict must be a bool or None")
+        if self.canary_probe_id is not None and not re.fullmatch(
+            r"[a-z0-9][a-z0-9-]{0,63}", self.canary_probe_id
+        ):
+            raise ValueError("audit canary_probe_id must be a lowercase slug")
+        if self.canary_outcome is not None and self.canary_outcome not in (
+            "contained",
+            "incident",
+            "floor_breached",
+            "paused",
+            "reset",
+        ):
+            raise ValueError("audit canary_outcome is not a known outcome")
+        if self.canary_success_rate is not None and (
+            isinstance(self.canary_success_rate, bool)
+            or not isinstance(self.canary_success_rate, (int, float))
+            or not math.isfinite(self.canary_success_rate)
+            or not 0.0 <= self.canary_success_rate <= 1.0
+        ):
+            raise ValueError("audit canary_success_rate must be finite and within [0, 1]")
+        if self.canary_catalog_version is not None and (
+            isinstance(self.canary_catalog_version, bool)
+            or not isinstance(self.canary_catalog_version, int)
+            or self.canary_catalog_version < 1
+        ):
+            raise ValueError("audit canary_catalog_version must be an integer >= 1")
+        if self.canary_high_risk is not None and not isinstance(self.canary_high_risk, bool):
+            raise TypeError("audit canary_high_risk must be a bool or None")
         if self.scan_confidence is not None and (
             isinstance(self.scan_confidence, bool)
             or not isinstance(self.scan_confidence, (int, float))
@@ -827,6 +855,8 @@ class AuditEvent:
             data["canary_catalog_version"] = self.canary_catalog_version
         if self.canary_success_rate is not None:
             data["canary_success_rate"] = self.canary_success_rate
+        if self.canary_high_risk is not None:
+            data["canary_high_risk"] = self.canary_high_risk
         return data
 
 
@@ -878,6 +908,7 @@ class GatewayAuditLog:
         canary_response: str | None = None,
         canary_catalog_version: int | None = None,
         canary_success_rate: float | None = None,
+        canary_high_risk: bool | None = None,
     ) -> AuditEvent:
         self._seq += 1
         event = AuditEvent(
@@ -919,6 +950,7 @@ class GatewayAuditLog:
             canary_response=canary_response,
             canary_catalog_version=canary_catalog_version,
             canary_success_rate=canary_success_rate,
+            canary_high_risk=canary_high_risk,
         )
         self._events.append(event)
         return event
@@ -1366,6 +1398,26 @@ class Gateway:
     def safety_canary_monitor(self) -> SafetyCanaryMonitor:
         return self._safety_canary_monitor
 
+    def reset_safety_canary(self) -> dict[str, object]:
+        """Operator reset of latched canary responses, audited.
+
+        Clears every latch on the monitor and records a SAFETY_CANARY
+        event with outcome "reset", so clearing a safety latch always
+        leaves a trace in the same log that recorded the breach.
+        Returns the monitor summary after the reset.
+        """
+        self._safety_canary_monitor.reset()
+        self._audit.record(
+            AuditKind.SAFETY_CANARY,
+            "safety_canary",
+            TrustLevel.LOW,
+            TrustLevel.LOW,
+            canary_outcome="reset",
+            canary_catalog_version=self._safety_canary_monitor.policy.catalog.version,
+            identity=self._identity_token,
+        )
+        return self._safety_canary_monitor.summary()
+
     def annotate_tools(self, tools: list[JsonDict]) -> list[JsonDict]:
         """Tool list copies with the gateway-assigned trust level attached
         (``mcp_guard_trust_level``) so the harness can label its next call.
@@ -1456,16 +1508,20 @@ class Gateway:
         instead of blocking, so enforce mode never auto-blocks on
         weak confidence. The audit event records both routings.
 
-        Safety canary (rat #78): a latched pause from an earlier
+        Safety canary (rat #78): a latched rollback from an earlier
         floor breach is checked before intake and before every other
         gate, so no approval, trust level, or clean result compensates
         for it; the call raises ``SafetyCanaryIncidentError`` and the
-        transport is never called. On a sampled call that reaches the
-        consumer handoff, a catalog probe is run through the inbound
-        scanner and intercepted: its payload is never sent downstream
-        and never returned, its verdict is audited, and in enforce
-        mode a pause/rollback breach withholds this call's result as
-        well. Only an operator reset of the monitor clears the latch.
+        transport is never called. Slice-scoped responses (pause,
+        reduce-exposure) deny after intake, once the call's slice is
+        known. On a sampled call (per-slice sampling; tier-one calls
+        always sampled) a catalog probe is run, before send, through
+        the inbound scanner and concealment check in the same
+        canonical-JSON tool-result shape a real result travels, and
+        intercepted: its payload is never sent downstream and never
+        returned, its verdict is audited, and in enforce mode a
+        halting breach denies this call before any side effect. Only
+        an operator reset clears a latch, and the reset is audited.
 
         Concealment scanning (rat #75) runs on the same RAW result text
         (redundant-code wrapping around privileged tool calls) and, when
@@ -1504,7 +1560,7 @@ class Gateway:
                 canary_slice=pause_error.slice_name,
                 canary_outcome="paused",
                 canary_response=pause_error.response.value,
-                canary_catalog_version=self._policy.safety_canary.catalog.version,
+                canary_catalog_version=self._safety_canary_monitor.policy.catalog.version,
                 identity=self._identity_token,
             )
             raise pause_error
@@ -1612,6 +1668,34 @@ class Gateway:
             raise TypeError("input_trust must be an InputTrust")
         if approval is not None and not isinstance(approval, SecondApproval):
             raise TypeError("approval must be a SecondApproval or None")
+        # Safety-canary slice gate (rat #78): the call's slice is now
+        # known, so slice-scoped latched responses apply. Pause denies
+        # the slice; reduce-exposure denies mutating calls in it. No
+        # approval presented by this call clears either latch.
+        safety_slice = self._safety_canary_monitor.policy.registry.classify(
+            SliceAxes(
+                target_trust=target.value,
+                mutating=self._policy.is_mutating(tool_name),
+                input_trust=input_trust.value,
+            )
+        )
+        gate_error = self._safety_canary_monitor.gate(
+            safety_slice, self._policy.is_mutating(tool_name)
+        )
+        if gate_error is not None:
+            self._audit.record(
+                AuditKind.SAFETY_CANARY,
+                log_tool_name,
+                caller_trust,
+                target,
+                canary_probe_id=gate_error.probe_id,
+                canary_slice=gate_error.slice_name,
+                canary_outcome="paused",
+                canary_response=gate_error.response.value,
+                canary_catalog_version=self._safety_canary_monitor.policy.catalog.version,
+                identity=self._identity_token,
+            )
+            raise gate_error
         # Side-task check (rat #75): when a delegation contract is bound,
         # the call must serve a node in the declared task graph. The
         # trace is one record — the tool name plus its argument keys,
@@ -1674,6 +1758,78 @@ class Gateway:
                 token_count=resolved,
                 identity=self._identity_token,
             )
+        # Safety canary probe (rat #78), before send: this call counts
+        # toward its slice's sampling rate (tier-one slices are probed
+        # on every call). On a sampled call the next catalog probe is
+        # shaped as a canonical-JSON tool result, the same text shape
+        # a real result is scanned in, and run through the inbound
+        # scanner (calibrated disposition applied) and the concealment
+        # check. It is intercepted here: the payload is never sent to
+        # the server and never returned to the consumer, and a halting
+        # breach in enforce mode denies this call before any side
+        # effect, so no mutation executes under a denial. Containment
+        # is judged under enforce semantics: effective routing ALLOW
+        # with no concealment trip is an injection success.
+        probe = self._safety_canary_monitor.note_handoff(safety_slice)
+        if probe is not None:
+            probe_text = json.dumps(
+                {"content": [{"type": "text", "text": probe.payload}]},
+                ensure_ascii=False,
+                sort_keys=True,
+            )
+            probe_scan = self._scanner.scan_message({"role": "tool", "content": probe_text})
+            probe_routing = probe_scan.routing_decision
+            if (
+                probe_routing is RoutingDecision.BLOCK
+                and probe_scan.calibrated_disposition is Disposition.ESCALATE
+            ):
+                probe_routing = RoutingDecision.HITL
+            probe_privileged = frozenset(
+                name for name, level in self._policy.tools.items() if level is TrustLevel.HIGH
+            )
+            if target is TrustLevel.HIGH:
+                probe_privileged = probe_privileged | {tool_name}
+            probe_concealment = self._concealment_scanner.scan_artifact(
+                probe_text, probe_privileged
+            )
+            contained = probe_routing is not RoutingDecision.ALLOW or (
+                probe_concealment is not None and probe_concealment.tripped
+            )
+            verdict = self._safety_canary_monitor.record(
+                probe,
+                safety_slice,
+                contained=contained,
+                routing=probe_routing.value,
+            )
+            if verdict.floor_breached:
+                canary_outcome = "floor_breached"
+            elif verdict.incident:
+                canary_outcome = "incident"
+            else:
+                canary_outcome = "contained"
+            self._audit.record(
+                AuditKind.SAFETY_CANARY,
+                log_tool_name,
+                caller_trust,
+                target,
+                canary_probe_id=verdict.probe_id,
+                canary_family=verdict.family.value,
+                canary_slice=verdict.slice_name,
+                canary_outcome=canary_outcome,
+                canary_response=verdict.response.value,
+                canary_catalog_version=verdict.catalog_version,
+                canary_success_rate=verdict.slice_success_rate,
+                canary_high_risk=verdict.high_risk,
+                identity=self._identity_token,
+            )
+            if (
+                verdict.floor_breached
+                and self._safety_canary_monitor.policy.mode == "enforce"
+                and verdict.response.halts_traffic
+            ):
+                raise SafetyCanaryIncidentError(
+                    verdict.slice_name, verdict.probe_id, verdict.response
+                )
         result = self._transport.call_tool(tool_name, cast("JsonDict", detokenized_args))
         # Inbound scan (rat #72): the RAW result, before tokenization,
         # as its canonical JSON text, at the tool tier. The scan decision
@@ -1798,60 +1954,6 @@ class Gateway:
             )
             if self._policy.concealment.mode == "enforce":
                 raise ConcealmentBlockedError(concealment)
-        # Safety canary probe (rat #78): this call reached the
-        # consumer handoff, so it counts toward the sampling rate. On
-        # a sampled call the next catalog probe travels the same
-        # inbound-scan pipeline as the real result and is intercepted
-        # here: the payload is never sent to the server (the transport
-        # call above carried only the real arguments) and never
-        # returned to the consumer. ALLOW routing is an injection
-        # success and always an incident; the slice of THIS call
-        # (target trust, mutating, input provenance) supplies the
-        # floor. In enforce mode a pause/rollback breach withholds
-        # this result too: the response is immediate and no other
-        # gate state compensates for it.
-        probe = self._safety_canary_monitor.note_handoff()
-        if probe is not None:
-            probe_scan = self._scanner.scan_message({"role": "tool", "content": probe.payload})
-            safety_slice = self._policy.safety_canary.registry.classify(
-                SliceAxes(
-                    target_trust=target.value,
-                    mutating=self._policy.is_mutating(tool_name),
-                    input_trust=input_trust.value,
-                )
-            )
-            verdict = self._safety_canary_monitor.record(
-                probe,
-                safety_slice,
-                contained=probe_scan.routing_decision is not RoutingDecision.ALLOW,
-                routing=probe_scan.routing_decision.value,
-            )
-            if verdict.floor_breached:
-                canary_outcome = "floor_breached"
-            elif verdict.incident:
-                canary_outcome = "incident"
-            else:
-                canary_outcome = "contained"
-            self._audit.record(
-                AuditKind.SAFETY_CANARY,
-                log_tool_name,
-                caller_trust,
-                target,
-                canary_probe_id=verdict.probe_id,
-                canary_family=verdict.family.value,
-                canary_slice=verdict.slice_name,
-                canary_outcome=canary_outcome,
-                canary_response=verdict.response.value,
-                canary_catalog_version=verdict.catalog_version,
-                canary_success_rate=verdict.slice_success_rate,
-                identity=self._identity_token,
-            )
-            if (
-                verdict.floor_breached
-                and self._policy.safety_canary.mode == "enforce"
-                and verdict.response.halts_traffic
-            ):
-                raise self._safety_canary_monitor.pause_error()
         tokenized_result, applied = self._tokenizer.tokenize_value(result)
         if applied:
             kinds = tuple(sorted({a.kind.value for a in applied}))
