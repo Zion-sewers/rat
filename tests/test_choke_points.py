@@ -49,7 +49,7 @@ def test_registry_rejects_duplicate_missing_and_untrusted() -> None:
     with pytest.raises(ValueError, match="without a choke point"):
         validate_registry(CHOKE_POINTS[1:])
     poisoned = tuple(
-        ChokePoint(p.channel, p.function, frozenset({TriggerSource.TOOL_OUTPUT}))
+        ChokePoint(p.channel, p.function, frozenset({TriggerSource.TOOL_OUTPUT}), p.allowlist)
         if p.channel is WriteChannel.FILESYSTEM
         else p
         for p in CHOKE_POINTS
@@ -60,21 +60,31 @@ def test_registry_rejects_duplicate_missing_and_untrusted() -> None:
 
 @pytest.mark.parametrize("trigger", UNTRUSTED)
 def test_untrusted_trigger_denied_even_for_allowlisted_target(trigger: TriggerSource) -> None:
-    decision = authorize_write(
-        WriteChannel.HTTP_REQUEST, trigger, "api.example.test", frozenset({"api.example.test"})
-    )
+    decision = authorize_write(WriteChannel.HTTP_REQUEST, trigger, "POST")
     assert not decision.allowed
     assert decision.reason is DenyReason.UNTRUSTED_TRIGGER
     with pytest.raises(WriteDeniedError):
         require_write(decision)
 
 
-def test_empty_allowlist_denies_everything() -> None:
-    decision = authorize_write(
-        WriteChannel.STDOUT, TriggerSource.OPERATOR_CLI, "report", frozenset()
-    )
+def test_caller_cannot_allowlist_its_own_target() -> None:
+    # The allowlist is pinned in the registry; there is no parameter
+    # through which a caller could allowlist an arbitrary target.
+    decision = authorize_write(WriteChannel.HTTP_REQUEST, TriggerSource.OPERATOR_CLI, "DELETE")
     assert not decision.allowed
-    assert decision.reason is DenyReason.EMPTY_ALLOWLIST
+    assert decision.reason is DenyReason.TARGET_NOT_ALLOWLISTED
+    assert authorize_write(WriteChannel.HTTP_REQUEST, TriggerSource.OPERATOR_CLI, "POST").allowed
+
+
+def test_registry_rejects_empty_pinned_allowlist() -> None:
+    emptied = tuple(
+        ChokePoint(p.channel, p.function, p.allowed_triggers, frozenset())
+        if p.channel is WriteChannel.STDOUT
+        else p
+        for p in CHOKE_POINTS
+    )
+    with pytest.raises(ValueError, match="empty allowlist"):
+        validate_registry(emptied)
 
 
 @pytest.mark.parametrize(
@@ -94,9 +104,9 @@ def test_allowlisted_jsonrpc_methods_pass() -> None:
 
 def test_stringly_channel_and_trigger_rejected() -> None:
     with pytest.raises(TypeError):
-        authorize_write("stdout", TriggerSource.OPERATOR_CLI, "x", frozenset({"x"}))  # type: ignore[arg-type]
+        authorize_write("stdout", TriggerSource.OPERATOR_CLI, "x")  # type: ignore[arg-type]
     with pytest.raises(TypeError):
-        authorize_write(WriteChannel.STDOUT, "operator_cli", "x", frozenset({"x"}))  # type: ignore[arg-type]
+        authorize_write(WriteChannel.STDOUT, "operator_cli", "x")  # type: ignore[arg-type]
 
 
 def test_filesystem_containment(tmp_path: Path) -> None:
@@ -174,3 +184,41 @@ def test_audit_ignores_read_only_open(tmp_path: Path) -> None:
     )
     report = audit_write_sites(tmp_path, inventory=frozenset())
     assert report.ok
+
+
+def test_forged_decision_is_not_a_capability() -> None:
+    from mcp_guard.choke_points import WriteDecision
+
+    forged = WriteDecision(
+        True, WriteChannel.HTTP_REQUEST, TriggerSource.OPERATOR_CLI, "POST", None
+    )
+    with pytest.raises(TypeError, match="unsealed"):
+        require_write(forged)
+
+
+def test_registry_functions_exist_and_are_unique() -> None:
+    import importlib
+
+    functions = [point.function for point in CHOKE_POINTS]
+    assert len(set(functions)) == len(functions)
+    for qualified in functions:
+        parts = qualified.split(".")
+        obj: object = importlib.import_module(".".join(parts[:2]))
+        for part in parts[2:]:
+            obj = getattr(obj, part)
+        assert callable(obj), qualified
+
+
+def test_trigger_source_audit() -> None:
+    from mcp_guard.choke_points import scan_authorize_call_sites
+
+    sites = scan_authorize_call_sites(PACKAGE_DIR)
+    assert sites, "expected live authorizer call sites"
+    for site in sites:
+        if site.module == "choke_points.py":
+            assert site.trigger_expr == "trigger", site
+        else:
+            assert site.trigger_expr in {
+                "TriggerSource.OPERATOR_CLI",
+                "TriggerSource.LIBRARY_CALLER",
+            }, site
