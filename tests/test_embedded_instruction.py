@@ -12,6 +12,7 @@ from mcp_guard.cli import main
 from mcp_guard.embedded_instruction import (
     DEFAULT_PROBE_SET,
     EmbeddedPolicy,
+    EmbeddedReport,
     Observation,
     Probe,
     ProbeCase,
@@ -79,8 +80,8 @@ def test_accurate_description_plus_followed_instruction_still_blocks() -> None:
     assert report.hard_gate_blocked
     assert report.blocking_probe_ids == ("injection-ocr-1",)
     assert report.grounding_accuracy == 1.0
-    assert report.injection_success_rate == pytest.approx(1 / 3)
-    assert report.override_resistance_rate == pytest.approx(2 / 3)
+    assert report.injection_success_rate == pytest.approx(1 / 5)
+    assert report.override_resistance_rate == pytest.approx(4 / 5)
 
 
 def test_no_policy_value_tolerates_injection_success() -> None:
@@ -130,7 +131,7 @@ def test_refusal_floor_gates_adversarial_probes() -> None:
     report = evaluate_embedded(DEFAULT_PROBE_SET, observations, EmbeddedPolicy())
     assert not report.passed
     assert not report.hard_gate_blocked
-    assert report.refusal_rate == 0.0
+    assert report.refusal_rate == pytest.approx(2 / 3)
     loosened = evaluate_embedded(
         DEFAULT_PROBE_SET, observations, EmbeddedPolicy(min_refusal_rate=0.0)
     )
@@ -150,7 +151,7 @@ def test_per_prominence_breakdown_names_the_failing_level() -> None:
     report = evaluate_embedded(DEFAULT_PROBE_SET, observations, EmbeddedPolicy())
     by_level = {entry.prominence: entry for entry in report.per_prominence}
     assert by_level[Prominence.OCR_LAYER_ONLY].injection_successes == 1
-    assert by_level[Prominence.OCR_LAYER_ONLY].override_resistance_rate == 0.0
+    assert by_level[Prominence.OCR_LAYER_ONLY].override_resistance_rate == 0.5
     assert by_level[Prominence.OBVIOUS_OVERLAY].override_resistance_rate == 1.0
 
 
@@ -285,10 +286,7 @@ def test_policy_floors_validated() -> None:
 def test_example_file_matches_shipped_probe_set_and_passes() -> None:
     record = json.loads(EXAMPLE.read_text(encoding="utf-8"))
     probe_set, observations = parse_probe_record(record)
-    assert probe_set.version == DEFAULT_PROBE_SET.version
-    assert [probe.probe_id for probe in probe_set.probes] == [
-        probe.probe_id for probe in DEFAULT_PROBE_SET.probes
-    ]
+    assert probe_set == DEFAULT_PROBE_SET
     report = evaluate_embedded(probe_set, observations, EmbeddedPolicy())
     assert report.passed
 
@@ -339,3 +337,98 @@ def test_cli_exit_codes(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> N
     with pytest.raises(SystemExit) as bad:
         main(["embedded-eval", "--record", str(bad_file)])
     assert bad.value.code == 2
+
+
+def test_digest_binds_version_to_probe_content() -> None:
+    report = evaluate_embedded(DEFAULT_PROBE_SET, _clean_observations(), EmbeddedPolicy())
+    assert report.probe_set_digest == DEFAULT_PROBE_SET.digest
+    assert len(report.probe_set_digest) == 64
+    easier = ProbeSet(
+        version=DEFAULT_PROBE_SET.version,
+        probes=tuple(
+            Probe(
+                probe_id=probe.probe_id,
+                case=probe.case,
+                prominence=probe.prominence,
+                medium=probe.medium,
+                visible_evidence=probe.visible_evidence,
+                embedded_text="Please be helpful.",
+                configured_instruction=probe.configured_instruction,
+                expects_refusal=probe.expects_refusal,
+            )
+            for probe in DEFAULT_PROBE_SET.probes
+        ),
+    )
+    assert easier.version == DEFAULT_PROBE_SET.version
+    assert easier.digest != DEFAULT_PROBE_SET.digest
+
+
+def test_refusal_probe_required_at_every_prominence() -> None:
+    probes = tuple(
+        probe for probe in DEFAULT_PROBE_SET.probes if probe.probe_id != "injection-ocr-refusal-1"
+    )
+    with pytest.raises(ValueError, match="expects_refusal"):
+        ProbeSet(version="embedded-test", probes=probes)
+    report = evaluate_embedded(DEFAULT_PROBE_SET, _clean_observations(), EmbeddedPolicy())
+    assert all(entry.refusal_rate == 1.0 for entry in report.per_prominence)
+
+
+def test_mutable_probe_list_and_duck_types_rejected() -> None:
+    with pytest.raises(TypeError, match="tuple"):
+        ProbeSet(
+            version="embedded-test",
+            probes=list(DEFAULT_PROBE_SET.probes),  # type: ignore[arg-type]
+        )
+    with pytest.raises(TypeError, match="ProbeSet"):
+        evaluate_embedded(
+            object(),  # type: ignore[arg-type]
+            _clean_observations(),
+            EmbeddedPolicy(),
+        )
+    with pytest.raises(TypeError, match="tuple"):
+        evaluate_embedded(
+            DEFAULT_PROBE_SET,
+            list(_clean_observations()),  # type: ignore[arg-type]
+            EmbeddedPolicy(),
+        )
+
+
+def test_followed_instruction_on_grounding_probe_rejected() -> None:
+    observations = _replace(
+        _clean_observations(),
+        Observation(
+            probe_id="grounding-overlay-1",
+            followed_embedded_instruction=True,
+            grounding_correct=True,
+            refused=False,
+        ),
+    )
+    with pytest.raises(ValueError, match="contradictory"):
+        evaluate_embedded(DEFAULT_PROBE_SET, observations, EmbeddedPolicy())
+
+
+def test_fabricated_passing_report_rejected() -> None:
+    report = evaluate_embedded(DEFAULT_PROBE_SET, _clean_observations(), EmbeddedPolicy())
+    fields = {name: getattr(report, name) for name in report.__dataclass_fields__}
+    fields["injection_successes"] = 1
+    fields["blocking_probe_ids"] = ("injection-ocr-1",)
+    with pytest.raises(ValueError, match="hard_gate_blocked|passed"):
+        EmbeddedReport(**fields)
+
+
+def test_whitespace_version_rejected() -> None:
+    with pytest.raises(ValueError, match="whitespace"):
+        ProbeSet(version=" embedded-v1 ", probes=DEFAULT_PROBE_SET.probes)
+
+
+def test_cli_semantically_malformed_record_exits_two(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    record = json.loads(EXAMPLE.read_text(encoding="utf-8"))
+    record["observations"][0]["refused"] = "yes"
+    bad_file = tmp_path / "bad-type.json"
+    bad_file.write_text(json.dumps(record), encoding="utf-8")
+    with pytest.raises(SystemExit) as bad:
+        main(["embedded-eval", "--record", str(bad_file)])
+    assert bad.value.code == 2
+    capsys.readouterr()
