@@ -4049,6 +4049,31 @@ DEFAULTS: list[Default] = [
         ),
         location="src/mcp_guard/cli.py",
     ),
+    # --- embedded_instruction.py + cli embedded-eval (rat #87) ----------
+    Default(
+        id="embedded_instruction:_parse_enum:except:ValueError",
+        kind="except-path",
+        value="ValueError",
+        rationale=(
+            "An unknown probe case or prominence wire value is "
+            "re-raised as a ValueError naming only the valid values; "
+            "the rejected caller-supplied string is never echoed into "
+            "logs or CLI output, and a mislabeled probe fails closed "
+            "instead of escaping its case or prominence gate."
+        ),
+        location="src/mcp_guard/embedded_instruction.py",
+    ),
+    Default(
+        id="cli:_run_embedded_eval:except:(OSError, TypeError, ValueError)",
+        kind="except-path",
+        value="(OSError, TypeError, ValueError)",
+        rationale=(
+            "Unreadable or malformed embedded-instruction input exits "
+            "2 with no report printed, so a broken record can never "
+            "read as a passing hard gate in CI."
+        ),
+        location="src/mcp_guard/cli.py",
+    ),
 ]
 
 BY_ID: dict[str, Default] = {d.id: d for d in DEFAULTS}
