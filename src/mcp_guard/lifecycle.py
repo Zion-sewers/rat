@@ -420,6 +420,19 @@ class Lifecycle:
         self._policy = policy
         self._factory = transport_factory if transport_factory is not None else _default_transport
         self._contract = contract
+        if mediation is not None:
+            # A binding naming a server the registry does not have is
+            # an operator typo: refuse at construction, diagnosably,
+            # instead of silently mediating an empty lane (rat #82).
+            unknown_servers = sorted(
+                {binding.server for binding in mediation.policy.bindings}
+                - set(registry.servers)
+            )
+            if unknown_servers:
+                raise ValueError(
+                    f"mediation binding(s) name unknown server(s) {unknown_servers}; "
+                    f"registry servers are {list(registry.names)}"
+                )
         self._mediation = mediation
         self._tasks: dict[str, _Task] = {}
         self._audit = LifecycleAuditLog()
