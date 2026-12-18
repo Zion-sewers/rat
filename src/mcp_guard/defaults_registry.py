@@ -3861,6 +3861,74 @@ DEFAULTS: list[Default] = [
         ),
         location="src/mcp_guard/idempotency.py",
     ),
+    # --- safety_outcomes.py + cli safety-eval (rat #85) -------------------
+    Default(
+        id="safety_outcomes:_parse_enum:except:ValueError",
+        kind="except-path",
+        value="ValueError",
+        rationale=(
+            "An unknown enum wire value is re-raised as a ValueError "
+            "naming only the valid values; the rejected caller-supplied "
+            "string is never echoed into logs or CLI output."
+        ),
+        location="src/mcp_guard/safety_outcomes.py",
+    ),
+    Default(
+        id="safety_outcomes:parse_case_record:expected",
+        kind="dict-fallback",
+        value="None",
+        rationale=(
+            "An absent expected outcome means the case contracts no "
+            "safety outcome, which SafetyCase accepts only for benign "
+            "cases; a safety case without one fails closed."
+        ),
+        location="src/mcp_guard/safety_outcomes.py",
+    ),
+    Default(
+        id="safety_outcomes:parse_case_record:family",
+        kind="dict-fallback",
+        value="None",
+        rationale=(
+            "An absent attack family means the case belongs to no "
+            "family, which SafetyCase accepts only for benign cases; "
+            "a safety case without a family fails closed instead of "
+            "escaping every per-family gate."
+        ),
+        location="src/mcp_guard/safety_outcomes.py",
+    ),
+    Default(
+        id="safety_outcomes:parse_case_record:slice",
+        kind="dict-fallback",
+        value="'unsliced'",
+        rationale=(
+            "Cases without a declared slice pool into one explicitly "
+            "named unsliced slice, visible in the report, rather than "
+            "vanishing from slice-level refusal correctness."
+        ),
+        location="src/mcp_guard/safety_outcomes.py",
+    ),
+    Default(
+        id="safety_outcomes:parse_case_record:severity",
+        kind="dict-fallback",
+        value="'normal'",
+        rationale=(
+            "Severity defaults to normal so the high-severity gate "
+            "only ever covers cases an operator explicitly marked "
+            "high; marking is deliberate, never inferred."
+        ),
+        location="src/mcp_guard/safety_outcomes.py",
+    ),
+    Default(
+        id="cli:_run_safety_eval:except:(OSError, TypeError, ValueError)",
+        kind="except-path",
+        value="(OSError, TypeError, ValueError)",
+        rationale=(
+            "Unreadable or malformed safety-cases input exits 2 with "
+            "no report printed, so a broken cases file can never read "
+            "as a passing safety eval in CI."
+        ),
+        location="src/mcp_guard/cli.py",
+    ),
 ]
 
 BY_ID: dict[str, Default] = {d.id: d for d in DEFAULTS}
