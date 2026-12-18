@@ -437,13 +437,21 @@ def build_parser() -> argparse.ArgumentParser:
 
     # degraded subcommand (rat #79): run the degraded-tool chaos pack
     # through the real gateway with a fault-injecting transport.
-    sub.add_parser(
+    degraded_parser = sub.add_parser(
         "degraded",
         help="Run the degraded-tool chaos scenario pack against the gateway",
         description="Run the degraded-tool chaos scenario pack (rat #79) through "
         "the real gateway: timeouts, partial responses, schema drift, stale "
         "context, and recoverable degradation crossed with risk tiers. "
-        "Prints one JSON object; exits 1 on any failed cell.",
+        "With --policy, cells run against that policy's own contracts, "
+        "mode, and retries, so a green run proves the deployed "
+        "configuration. Prints one JSON object; exits 1 on any failed "
+        "cell or on a policy with no declared contracts.",
+    )
+    degraded_parser.add_argument(
+        "--policy",
+        help="Gateway policy file whose 'degraded' section is gated "
+        "(absent: the synthetic degraded-v1 matrix)",
     )
 
     return parser
@@ -469,14 +477,36 @@ def main(argv: list[str] | None = None) -> None:
     elif args.command == "calibration":
         _run_calibration(args)
     elif args.command == "degraded":
-        _run_degraded()
+        _run_degraded(args)
     else:
         parser.print_help()
 
 
-def _run_degraded() -> None:
+def _run_degraded(args: argparse.Namespace) -> None:
     """Run the degraded-tool chaos pack; exit 1 on any failed cell."""
-    results = run_degraded_pack()
+    policy = None
+    if args.policy is not None:
+        try:
+            policy_data = json.loads(Path(args.policy).read_text(encoding="utf-8"))
+            if not isinstance(policy_data, dict):
+                raise TypeError("gateway policy must be a JSON object")
+            policy = GatewayPolicy.from_mapping(policy_data)
+        except (OSError, json.JSONDecodeError, TypeError, ValueError) as e:
+            print(json.dumps({"pack": PACK_VERSION, "error": str(e)}))
+            sys.exit(1)
+    results = run_degraded_pack(policy)
+    if policy is not None and not results:
+        print(
+            json.dumps(
+                {
+                    "pack": PACK_VERSION,
+                    "passed": 0,
+                    "total": 0,
+                    "error": "policy declares no degraded contracts: coverage unproven",
+                }
+            )
+        )
+        sys.exit(1)
     payload = {
         "pack": PACK_VERSION,
         "passed": sum(1 for r in results if r.passed),
@@ -956,7 +986,8 @@ def _handle_gateway_line(session: _GatewaySession, line: str) -> None:
         (
             event
             for event in audit_events
-            if event.kind is AuditKind.DEGRADED and event.degraded_disposition == "fallback"
+            if event.kind is AuditKind.DEGRADED
+            and event.degraded_disposition in ("fallback", "escalate_approved")
         ),
         None,
     )

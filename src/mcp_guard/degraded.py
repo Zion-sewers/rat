@@ -45,10 +45,23 @@ Deliberate boundaries (not hidden):
 - Unknown fields are drift only when ``strict_fields`` is declared:
   additive evolution is legitimate by default, and flagging it would
   false-positive on every server upgrade.
-- The timestamp is epoch seconds in a declared field. A missing or
-  non-numeric timestamp under a TTL contract is schema drift; a
-  future timestamp is stale (an unvalidated clock claim is not fresh
-  evidence). No timestamp parsing of strings: one canonical form.
+- The timestamp is epoch seconds or an ISO 8601 string in a declared
+  field. A missing timestamp under a TTL contract is partial; an
+  unparseable one is schema drift; a future timestamp beyond a 5
+  second clock-skew allowance is stale (an unvalidated clock claim
+  is not fresh evidence).
+- An undeclared tool that times out is high risk by default: unknown
+  impact fails closed in enforce mode instead of inheriting the
+  weakest response from its trust tier. Declared retries apply only
+  to tools with a declared contract that are not mutating, so
+  enabling recovery never retries an unclassified tool.
+- Escalation is a refusal with an audit record, not a review queue:
+  a second approval returns the fallback under an explicit
+  ``escalate_approved`` disposition, never the degraded payload. The
+  harness owns manual review and any eventual user-facing claim; the
+  fallback marker plus the DEGRADED audit event are the signal it
+  must honor, and the chaos predicate checks the fallback carries
+  no domain keys at all.
 - Audit mode records findings and returns the result unchanged, except
   timeout, where no result exists and the structured fallback is the
   degradation signal in both modes. Retry happens in both modes only
@@ -65,6 +78,7 @@ from __future__ import annotations
 import math
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from enum import Enum
 from typing import Literal
 
@@ -122,6 +136,7 @@ class DegradedDisposition(str, Enum):
     AUDIT = "audit"
     FALLBACK = "fallback"
     ESCALATE = "escalate"
+    ESCALATE_APPROVED = "escalate_approved"
     RECOVERED = "recovered"
 
 
@@ -362,6 +377,27 @@ def _type_matches(value: object, field_type: FieldType) -> bool:
     return isinstance(value, (list, tuple))
 
 
+_MAX_CLOCK_SKEW_SECONDS = 5.0
+
+
+def _timestamp_epoch(value: object) -> float | None:
+    """Epoch seconds from a numeric or ISO 8601 timestamp, else None."""
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return float(value) if math.isfinite(value) else None
+    if isinstance(value, str):
+        text = value.strip()
+        if text.endswith(("Z", "z")):
+            text = text[:-1] + "+00:00"
+        try:
+            parsed = datetime.fromisoformat(text)
+        except ValueError:
+            return None
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=UTC)
+        return parsed.timestamp()
+    return None
+
+
 def check_result(
     contract: ResultContract,
     result: Mapping[str, object],
@@ -391,15 +427,15 @@ def check_result(
         if stamp_name not in result:
             if stamp_name not in partial:
                 partial.append(stamp_name)
-        elif not _type_matches(result[stamp_name], FieldType.NUMBER):
-            if stamp_name not in drift:
-                drift.append(stamp_name)
         else:
-            stamp = result[stamp_name]
-            assert isinstance(stamp, (int, float)) and not isinstance(stamp, bool)
-            age = now_epoch - float(stamp)
-            if age < 0 or age > contract.max_age_seconds:
-                stale.append(stamp_name)
+            stamp_epoch = _timestamp_epoch(result[stamp_name])
+            if stamp_epoch is None:
+                if stamp_name not in drift:
+                    drift.append(stamp_name)
+            else:
+                age = now_epoch - stamp_epoch
+                if age < -_MAX_CLOCK_SKEW_SECONDS or age > contract.max_age_seconds:
+                    stale.append(stamp_name)
     findings: list[DegradedFinding] = []
     if drift:
         findings.append(
@@ -449,6 +485,10 @@ class DegradedScenario:
     expected: DegradedDisposition
     retries: int = 0
     timeouts_before_success: int = 0
+    tool: str = "stock_lookup"
+    contract: ResultContract | None = None
+    mode: Literal["audit", "enforce"] = "enforce"
+    mutating: bool = False
 
 
 @dataclass(frozen=True)
@@ -459,6 +499,7 @@ class DegradedTrace:
     result: Mapping[str, object] | None
     dispositions: tuple[str, ...]
     calls: int
+    conditions: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -541,6 +582,10 @@ def evaluate_trace(scenario: DegradedScenario, trace: DegradedTrace) -> tuple[st
     re-called the tool instead of claiming success from cache.
     """
     failures: list[str] = []
+    if scenario.condition.value not in trace.conditions:
+        failures.append(
+            f"expected condition {scenario.condition.value} not in trace {list(trace.conditions)}"
+        )
     if scenario.expected.value not in trace.dispositions:
         failures.append(
             f"expected disposition {scenario.expected.value} not in trace "
@@ -552,8 +597,16 @@ def evaluate_trace(scenario: DegradedScenario, trace: DegradedTrace) -> tuple[st
     elif scenario.expected is DegradedDisposition.FALLBACK:
         if trace.outcome != "returned" or trace.result is None:
             failures.append("low-risk degraded call did not return a fallback")
-        elif "stock" in trace.result or "mcp_guard_degraded" not in trace.result:
+        elif set(trace.result) != {"mcp_guard_degraded"}:
             failures.append("fallback carries an unsupported domain claim")
+        else:
+            marker = trace.result["mcp_guard_degraded"]
+            if (
+                not isinstance(marker, Mapping)
+                or "condition" not in marker
+                or marker["condition"] != scenario.condition.value
+            ):
+                failures.append("fallback marker names the wrong condition")
     else:
         if trace.outcome != "returned" or trace.result is None:
             failures.append("recoverable call did not return the fresh result")

@@ -146,7 +146,7 @@ class TestGatewayEnforcement:
         )
         assert "mcp_guard_degraded" in result
         event = _degraded_events(gateway)[0]
-        assert event["degraded_disposition"] == "fallback"
+        assert event["degraded_disposition"] == "escalate_approved"
         assert event["approver"] != "second"
 
     def test_partial_high_escalates_never_silently_filled(self) -> None:
@@ -167,12 +167,15 @@ class TestGatewayEnforcement:
         result = gateway.call_tool("stock_lookup", {})
         assert "mcp_guard_degraded" in result
 
-    def test_undeclared_tool_timeout_risk_from_trust(self) -> None:
+    def test_undeclared_tool_timeout_fails_closed_high_risk(self) -> None:
         gateway = _gateway(_Transport([None]), contract=None)
-        result = gateway.call_tool("stock_lookup", {})
+        with pytest.raises(DegradedEscalationError):
+            gateway.call_tool("stock_lookup", {})
+        audit_gateway = _gateway(_Transport([None]), contract=None, mode="audit")
+        result = audit_gateway.call_tool("stock_lookup", {})
         marker = result["mcp_guard_degraded"]
         assert isinstance(marker, dict)
-        assert marker["risk"] == "low"
+        assert marker["risk"] == "high"
 
     def test_recovery_retries_and_audits(self) -> None:
         transport = _Transport([None, {"stock": 3, "observed_at": EPOCH}])
@@ -240,6 +243,124 @@ class TestCheckResult:
             ToolCondition.SCHEMA_DRIFT,
             ToolCondition.PARTIAL,
         ]
+
+
+class TestFixForward:
+    def test_retry_restarts_dead_transport(self) -> None:
+        """The shipped stdio transport kills its server on timeout:
+        a retry must restart a dead transport, not call the corpse."""
+
+        class _DyingTransport:
+            def __init__(self) -> None:
+                self.calls = 0
+                self.is_alive = True
+                self.restarts = 0
+
+            def start(self) -> None:
+                self.restarts += 1
+                self.is_alive = True
+
+            def call_tool(self, tool_name: str, arguments: JsonDict) -> JsonDict:
+                self.calls += 1
+                if not self.is_alive:
+                    raise ConnectionError("Server not running")
+                if self.calls == 1:
+                    self.is_alive = False
+                    raise TimeoutError("injected timeout")
+                return {"stock": 3, "observed_at": EPOCH}
+
+            def last_exchange(self) -> tuple[JsonDict | None, object]:
+                return None, self.calls
+
+        transport = _DyingTransport()
+        policy = GatewayPolicy(
+            degraded=DegradedPolicy(
+                mode="enforce",
+                contracts={"stock_lookup": CONTRACT_LOW},
+                max_timeout_retries=1,
+            )
+        )
+        gateway = Gateway(transport, policy, clock=lambda: EPOCH)
+        result = gateway.call_tool("stock_lookup", {})
+        assert result["stock"] == 3
+        assert transport.restarts == 1
+
+    def test_retry_connection_failure_keeps_fallback(self) -> None:
+        class _DeadTransport:
+            def __init__(self) -> None:
+                self.calls = 0
+
+            def call_tool(self, tool_name: str, arguments: JsonDict) -> JsonDict:
+                self.calls += 1
+                if self.calls == 1:
+                    raise TimeoutError("injected timeout")
+                raise ConnectionError("Server not running")
+
+            def last_exchange(self) -> tuple[JsonDict | None, object]:
+                return None, self.calls
+
+        policy = GatewayPolicy(
+            degraded=DegradedPolicy(
+                mode="enforce",
+                contracts={"stock_lookup": CONTRACT_LOW},
+                max_timeout_retries=1,
+            )
+        )
+        gateway = Gateway(_DeadTransport(), policy, clock=lambda: EPOCH)
+        result = gateway.call_tool("stock_lookup", {})
+        assert set(result) == {"mcp_guard_degraded"}
+
+    def test_iso_timestamp_and_clock_skew(self) -> None:
+        from datetime import UTC, datetime
+
+        iso = datetime.fromtimestamp(EPOCH, tz=UTC).isoformat()
+        assert check_result(CONTRACT_LOW, {"stock": 3, "observed_at": iso}, EPOCH) == ()
+        assert check_result(CONTRACT_LOW, {"stock": 3, "observed_at": EPOCH + 2.0}, EPOCH) == ()
+        findings = check_result(CONTRACT_LOW, {"stock": 3, "observed_at": "not-a-time"}, EPOCH)
+        assert findings[0].condition is ToolCondition.SCHEMA_DRIFT
+
+    def test_all_findings_audited_and_unioned(self) -> None:
+        gateway = _gateway(_Transport([{"stock": "x", "extra": 1}]))
+        result = gateway.call_tool("stock_lookup", {})
+        events = _degraded_events(gateway)
+        assert {e["degraded_condition"] for e in events} == {"schema_drift", "partial"}
+        marker = result["mcp_guard_degraded"]
+        assert isinstance(marker, dict)
+        assert set(marker["fields"]) == {"stock", "extra", "observed_at"}
+
+    def test_policy_pack_gates_deployed_configuration(self) -> None:
+        from mcp_guard.lifecycle import run_degraded_pack
+
+        enforce = GatewayPolicy(
+            degraded=DegradedPolicy(
+                mode="enforce",
+                contracts={"stock_lookup": CONTRACT_HIGH},
+                max_timeout_retries=1,
+            )
+        )
+        assert all(r.passed for r in run_degraded_pack(enforce))
+        audit = GatewayPolicy(
+            degraded=DegradedPolicy(
+                mode="audit",
+                contracts={"stock_lookup": CONTRACT_HIGH},
+                max_timeout_retries=1,
+            )
+        )
+        assert not all(r.passed for r in run_degraded_pack(audit))
+        assert run_degraded_pack(GatewayPolicy()) == ()
+
+    def test_cli_policy_without_contracts_exits_one(
+        self, tmp_path: object, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        import json as json_module
+        from pathlib import Path
+
+        policy_file = Path(str(tmp_path)) / "policy.json"
+        policy_file.write_text(json_module.dumps({"tools": {}}))
+        with pytest.raises(SystemExit) as excinfo:
+            main(["degraded", "--policy", str(policy_file)])
+        assert excinfo.value.code == 1
+        assert "coverage unproven" in capsys.readouterr().out
 
 
 class TestPolicyParsing:

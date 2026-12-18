@@ -3773,6 +3773,40 @@ DEFAULTS: list[Default] = [
         ),
         location="src/mcp_guard/gateway.py",
     ),
+    Default(
+        id="cli:_run_degraded:except:(OSError, json.JSONDecodeError, TypeError, ValueError)",
+        kind="except-path",
+        value="(OSError, json.JSONDecodeError, TypeError, ValueError)",
+        rationale=(
+            "An unreadable or malformed policy file fails the "
+            "degraded gate with a JSON error and exit 1, never a "
+            "traceback and never a silent synthetic-pack pass."
+        ),
+        location="src/mcp_guard/cli.py",
+    ),
+    Default(
+        id="degraded:_timestamp_epoch:except:ValueError",
+        kind="except-path",
+        value="ValueError",
+        rationale=(
+            "An unparseable ISO 8601 timestamp is schema drift "
+            "(None here, named by check_result), never a crash and "
+            "never treated as fresh."
+        ),
+        location="src/mcp_guard/degraded.py",
+    ),
+    Default(
+        id="gateway:Gateway._call_with_degraded_handling:except:(ConnectionError, OSError)",
+        kind="except-path",
+        value="(ConnectionError, OSError)",
+        rationale=(
+            "A retry against a transport the timeout killed lands "
+            "in the audited degraded outcome instead of a bare "
+            "connection error destroying the fallback; a "
+            "first-attempt connection error still propagates."
+        ),
+        location="src/mcp_guard/gateway.py",
+    ),
 ]
 
 BY_ID: dict[str, Default] = {d.id: d for d in DEFAULTS}

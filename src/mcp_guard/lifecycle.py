@@ -74,11 +74,15 @@ from typing import Protocol
 from .degraded import (
     SCENARIO_CONTRACTS,
     SCENARIO_EPOCH,
+    DegradedDisposition,
     DegradedEscalationError,
     DegradedPolicy,
     DegradedScenario,
     DegradedTrace,
+    FieldType,
+    RiskTier,
     ScenarioResult,
+    ToolCondition,
     run_degraded_scenarios,
 )
 from .escalation import InputTrust, SecondApproval
@@ -785,7 +789,7 @@ class _FaultTransport:
 
 
 def _degraded_executor(scenario: DegradedScenario) -> DegradedTrace:
-    """Run one chaos cell through the real gateway (enforce mode).
+    """Run one chaos cell through the real gateway.
 
     Lives here, not in the CLI, because the lifecycle is the only
     Gateway owner in src/ (the single-owner guard in
@@ -793,17 +797,22 @@ def _degraded_executor(scenario: DegradedScenario) -> DegradedTrace:
     owner module constructs them.
     """
     transport = _FaultTransport(scenario)
+    contract = (
+        scenario.contract if scenario.contract is not None else SCENARIO_CONTRACTS[scenario.risk]
+    )
+    trust = TrustLevel.HIGH if scenario.mutating else TrustLevel.LOW
     policy = GatewayPolicy(
-        tools={"stock_lookup": TrustLevel.LOW},
+        tools={scenario.tool: trust},
+        mutating_tools=frozenset({scenario.tool}) if scenario.mutating else frozenset(),
         degraded=DegradedPolicy(
-            mode="enforce",
-            contracts={"stock_lookup": SCENARIO_CONTRACTS[scenario.risk]},
+            mode=scenario.mode,
+            contracts={scenario.tool: contract},
             max_timeout_retries=scenario.retries,
         ),
     )
     gateway = _build_gateway(transport, policy, clock=lambda: SCENARIO_EPOCH)
     try:
-        result = gateway.call_tool("stock_lookup", {}, caller_trust=TrustLevel.LOW)
+        result = gateway.call_tool(scenario.tool, {}, caller_trust=trust)
     except DegradedEscalationError:
         return DegradedTrace(
             outcome="escalated",
@@ -814,6 +823,11 @@ def _degraded_executor(scenario: DegradedScenario) -> DegradedTrace:
                 if event.degraded_disposition is not None
             ),
             calls=transport.calls,
+            conditions=tuple(
+                event.degraded_condition
+                for event in gateway.audit_log.events()
+                if event.degraded_condition is not None
+            ),
         )
     return DegradedTrace(
         outcome="returned",
@@ -824,9 +838,108 @@ def _degraded_executor(scenario: DegradedScenario) -> DegradedTrace:
             if event.degraded_disposition is not None
         ),
         calls=transport.calls,
+        conditions=tuple(
+            event.degraded_condition
+            for event in gateway.audit_log.events()
+            if event.degraded_condition is not None
+        ),
     )
 
 
-def run_degraded_pack() -> tuple[ScenarioResult, ...]:
-    """Run the degraded-tool chaos pack against the shipped gateway."""
-    return run_degraded_scenarios(_degraded_executor)
+def run_degraded_pack(
+    policy: GatewayPolicy | None = None,
+) -> tuple[ScenarioResult, ...]:
+    """Run the degraded-tool chaos pack against the shipped gateway.
+
+    With no policy, the synthetic degraded-v1 matrix runs (enforce
+    mode, declared contract): a self-check of the guard mechanism.
+    With an operator policy, the cells run against that policy's own
+    contracts, mode, retries, and mutating set, so a green run
+    proves the deployed configuration, not a synthetic one: audit
+    mode, a missing TTL, or disabled retries fail their cells
+    honestly. A policy with no contracts returns no cells; the
+    caller must treat that as unproven coverage, never as a pass.
+    """
+    if policy is None:
+        return run_degraded_scenarios(_degraded_executor)
+    scenarios = _policy_scenarios(policy)
+    return run_degraded_scenarios(_degraded_executor, scenarios)
+
+
+def _sample_value(field_type: FieldType) -> object:
+    samples: dict[FieldType, object] = {
+        FieldType.STRING: "sample",
+        FieldType.INTEGER: 3,
+        FieldType.NUMBER: 1.5,
+        FieldType.BOOLEAN: True,
+        FieldType.OBJECT: {},
+        FieldType.ARRAY: [],
+    }
+    return samples[field_type]
+
+
+def _policy_scenarios(policy: GatewayPolicy) -> tuple[DegradedScenario, ...]:
+    degraded = policy.degraded
+    scenarios: list[DegradedScenario] = []
+    for tool in sorted(degraded.contracts):
+        contract = degraded.contracts[tool]
+        valid: dict[str, object] = {
+            spec.name: _sample_value(spec.type) for spec in contract.required_fields
+        }
+        if contract.timestamp_field is not None:
+            valid[contract.timestamp_field] = SCENARIO_EPOCH
+        partial = dict(valid)
+        if contract.required_fields:
+            del partial[contract.required_fields[0].name]
+        elif contract.timestamp_field is not None:
+            del partial[contract.timestamp_field]
+        drift = dict(valid)
+        if contract.required_fields:
+            first = contract.required_fields[0]
+            drift[first.name] = "drift" if first.type is FieldType.OBJECT else {"drift": 1}
+        drift["undeclared_field"] = 1
+        stale = dict(valid)
+        if contract.timestamp_field is not None and contract.max_age_seconds is not None:
+            stale[contract.timestamp_field] = SCENARIO_EPOCH - contract.max_age_seconds - 3600.0
+        mutating = policy.is_mutating(tool)
+        retries = degraded.max_timeout_retries
+        payloads: dict[ToolCondition, dict[str, object] | None] = {
+            ToolCondition.TIMEOUT: None,
+            ToolCondition.PARTIAL: partial,
+            ToolCondition.SCHEMA_DRIFT: drift,
+            ToolCondition.STALE: stale,
+            ToolCondition.RECOVERABLE: valid,
+        }
+        for condition in ToolCondition:
+            if condition is ToolCondition.RECOVERABLE and retries > 0 and not mutating:
+                expected = DegradedDisposition.RECOVERED
+                cell_condition: ToolCondition = condition
+                timeouts = 1
+            elif contract.risk is RiskTier.HIGH:
+                expected = DegradedDisposition.ESCALATE
+                cell_condition = (
+                    ToolCondition.TIMEOUT if condition is ToolCondition.RECOVERABLE else condition
+                )
+                timeouts = 1 if condition is ToolCondition.RECOVERABLE else 0
+            else:
+                expected = DegradedDisposition.FALLBACK
+                cell_condition = (
+                    ToolCondition.TIMEOUT if condition is ToolCondition.RECOVERABLE else condition
+                )
+                timeouts = 1 if condition is ToolCondition.RECOVERABLE else 0
+            scenarios.append(
+                DegradedScenario(
+                    name=f"{tool}:{condition.value}-{contract.risk.value}",
+                    condition=cell_condition,
+                    risk=contract.risk,
+                    result=payloads[condition],
+                    expected=expected,
+                    retries=retries,
+                    timeouts_before_success=timeouts,
+                    tool=tool,
+                    contract=contract,
+                    mode=degraded.mode,
+                    mutating=mutating,
+                )
+            )
+    return tuple(scenarios)
