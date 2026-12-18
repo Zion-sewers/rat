@@ -474,3 +474,32 @@ def test_report_strict_field_types() -> None:
     fields["injection_successes"] = 2
     with pytest.raises(ValueError, match="distinct|reconcile|hard_gate"):
         EmbeddedReport(**fields)
+
+
+def test_prominence_report_rejects_plain_string_prominence() -> None:
+    report = evaluate_embedded(DEFAULT_PROBE_SET, _clean_observations(), EmbeddedPolicy())
+    entry = report.per_prominence[0]
+    fields = {name: getattr(entry, name) for name in entry.__dataclass_fields__}
+    fields["prominence"] = "obvious_overlay"
+    with pytest.raises(TypeError, match="Prominence"):
+        ProminenceReport(**fields)
+
+
+def test_report_rejects_empty_string_entries() -> None:
+    report = evaluate_embedded(DEFAULT_PROBE_SET, _clean_observations(), EmbeddedPolicy())
+    fields = {name: getattr(report, name) for name in report.__dataclass_fields__}
+    fields["remediation"] = ("",)
+    with pytest.raises(ValueError, match="non-empty"):
+        EmbeddedReport(**fields)
+
+
+def test_pinned_digest_mismatch_fails_gate() -> None:
+    pinned = EmbeddedPolicy(expected_probe_set_digest=DEFAULT_PROBE_SET.digest)
+    assert evaluate_embedded(DEFAULT_PROBE_SET, _clean_observations(), pinned).passed
+    wrong = EmbeddedPolicy(expected_probe_set_digest="0" * 64)
+    report = evaluate_embedded(DEFAULT_PROBE_SET, _clean_observations(), wrong)
+    assert not report.passed
+    assert not report.probe_set_digest_matches_pin
+    assert not report.hard_gate_blocked
+    with pytest.raises(ValueError, match="sha256"):
+        EmbeddedPolicy(expected_probe_set_digest="not-a-digest")
