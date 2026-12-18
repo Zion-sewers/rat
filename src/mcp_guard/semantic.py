@@ -47,6 +47,7 @@ import math
 import urllib.parse
 
 from .calibration import GuardrailReasoning
+from .choke_points import TriggerSource, WriteDeniedError, authorize_http_request, require_write
 
 __all__ = [
     "DEFAULT_BASE_URL",
@@ -231,6 +232,10 @@ class OllamaSemanticScorer:
         # urlopen audit (B310) does not apply to this transport. Every
         # transport failure, including a garbage status line
         # (http.client.HTTPException), raises SemanticScorerError.
+        try:
+            require_write(authorize_http_request(TriggerSource.LIBRARY_CALLER, "POST"))
+        except WriteDeniedError as exc:
+            raise SemanticScorerError("outbound HTTP write denied by choke point") from exc
         request_body = json.dumps(payload).encode("utf-8")
         connection: http.client.HTTPConnection = (
             http.client.HTTPSConnection(self._host, self._port, timeout=self._timeout_s)
