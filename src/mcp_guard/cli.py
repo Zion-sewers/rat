@@ -211,12 +211,18 @@ def build_parser() -> argparse.ArgumentParser:
             "JSON credential-mediation file (rat #82): "
             '{"allow_write": false, "operations": [{"tool": ..., '
             '"credential": ..., "credential_env": ..., '
-            '"argument_field": ..., "access": "read"}]}. The agent lane '
+            '"argument_field": ..., "server": ..., '
+            '"access": "read"}]}. The agent lane '
             "may call only the declared fixed read-mostly tool set; the "
             "mediation layer reads each secret from its own environment "
             "(credential_env names the variable) and injects it at the "
             "transport boundary, so the agent requests operations and "
-            "receives results only. Each operation names its server. "
+            "receives results only. Each operation names its server "
+            "(the registry name, or 'default' for a single-server "
+            "session); an unknown server or unknown key exits 1. "
+            "Consumed variables are scrubbed before servers spawn, so "
+            "a server that authenticates from its own environment "
+            "cannot be mediated this way. "
             "A missing variable exits 1 rather than starting unmediated; "
             "without this flag the closing line reports mediation_enabled false."
         ),
