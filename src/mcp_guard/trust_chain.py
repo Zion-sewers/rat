@@ -501,6 +501,17 @@ class ChainResult:
 
 def authorize_step(policy: TrustChainPolicy, step: ChainStep) -> StepResult:
     """Authorize one step or raise ChainDeniedError. Never flags-and-allows."""
+    if not step.inputs and step.required_tier is not TrustTier.UNTRUSTED:
+        # Denial by omission: a step that declares no inputs has no
+        # provenance to authorize a high-trust action with. Whatever
+        # it actually consumes is unlabeled, and unlabeled is lowest
+        # trust, so anything above UNTRUSTED is denied.
+        raise ChainDeniedError(
+            step_name=step.name,
+            reason=DenialReason.LABEL_STRIPPED,
+            required_tier=step.required_tier,
+            actual_tier=None,
+        )
     declared = {s.input_index: s.sanitizer_id for s in step.sanitizations}
     effective_tiers: list[TrustTier] = []
     for index, labeled in enumerate(step.inputs):
@@ -572,7 +583,9 @@ def run_step(policy: TrustChainPolicy, step: ChainStep, output_value: U) -> Labe
     (including declared sanitizations), so the orchestrator never
     re-labels a tool result by hand and resets provenance. Denial
     raises before any output label exists. A step with no inputs
-    produces an UNTRUSTED output sourced to the step itself.
+    produces an UNTRUSTED output sourced to the step itself, and is
+    denied outright above UNTRUSTED: no declared inputs means no
+    provenance to authorize a high-trust action with.
     """
     result = authorize_step(policy, step)
     if not step.inputs:
