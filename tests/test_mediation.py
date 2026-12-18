@@ -195,7 +195,7 @@ def test_context_audit_clean_and_dirty() -> None:
         "history": [{"q": "x"}],
     }
     assert config.vault.audit_context(clean) == ()
-    dirty = {"history": [{"note": f"key is {SECRET_B64}"}], SECRET: "as a key"}
+    dirty = {"history": [{"note": f"key is {SECRET_B64}"}], SECRET: "k"}
     findings = config.vault.audit_context(dirty)
     assert {finding.encoding for finding in findings} >= {"base64", "plain"}
     assert all(SECRET not in repr(finding) for finding in findings)
