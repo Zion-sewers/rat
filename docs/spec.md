@@ -1137,8 +1137,15 @@ memory, and `status` carries HTTP semantics as a classification
   record in-doubt (`IDEMPOTENCY_IN_DOUBT`, 409 on retry): the server
   may have executed, so the same key never re-sends; reconcile out
   of band and mint a new key for a new attempt. A post-execution
-  refusal (enforce-mode inbound scan / concealment) is recorded and
-  a replay re-raises the recorded problem without re-executing.
+  refusal (enforce-mode inbound scan block / concealment) is recorded
+  and a replay re-raises the recorded problem without re-executing.
+  A HITL escalation is not a refusal: the executed result is held,
+  an unapproved replay re-raises the escalation, and an approved
+  same-key replay returns the recorded result, so the approval
+  retry never re-executes under a fresh key. Every post-reservation
+  exit settles exactly once: a pre-send failure releases the key
+  (provably never sent), and a post-execution scanner/tokenizer
+  failure settles in-doubt.
 - A replay returns a fresh parse of the recorded tokenized result;
   mutating the returned object cannot corrupt the record. The CLI
   marks a replay line with top-level `"replayed": true`.
@@ -1151,12 +1158,19 @@ memory, and `status` carries HTTP semantics as a classification
 - Every keyed outcome records an `idempotency` audit event (outcome
   + key fingerprint, never content): executed, replayed, rejected,
   conflict, in_flight, in_doubt, refused_after_execution.
-- Boundary, stated plainly: the store lives in gateway memory for
-  the session, like the PII token map. A gateway restart forgets
-  keys; durable cross-process idempotency is a deployment store this
-  stdlib library does not ship. A tool the policy omits from
-  `mutating_tools` is not known-mutating and needs no key -- the
-  same declared-classification boundary as the rule of two.
+- Boundary, stated plainly: the guarantee is at-most-once per
+  gateway instance, for operator-declared mutating tools (plus any
+  call the caller keys). The store lives in gateway memory, like
+  the PII token map: a restart, a new task, or a second server
+  starts with an empty store, and durable cross-process
+  idempotency is a deployment store this stdlib library does not
+  ship. An unbound-identity gateway scopes keys under one shared
+  namespace, sound only under a single-principal assumption. A
+  tool the policy omits from `mutating_tools` is not
+  known-mutating and needs no key -- the same
+  declared-classification boundary as the rule of two. Upgrade
+  note: a policy that already declares `mutating_tools` must send
+  keys, or mutating calls fail closed.
 
 ### RFC 9457 problem details
 

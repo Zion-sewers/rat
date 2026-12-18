@@ -12,7 +12,12 @@ Adaptation: the "server" here is the gateway choke point
 is not known-mutating), and the record lives in gateway memory for
 the session, like the PII token map. There is no cross-process or
 durable store in this stdlib library; a gateway restart forgets keys,
-which is stated here and in the spec rather than claimed away.
+which is stated here and in the spec rather than claimed away. The
+guarantee is exactly: at-most-once per gateway instance, for
+operator-declared mutating tools (plus any call the caller keys).
+A fresh Gateway per task or server starts with an empty store, and
+an unbound-identity gateway scopes keys under one shared namespace,
+which is sound only under a single-principal assumption.
 
 Semantics, fail-closed at every boundary:
 
@@ -75,6 +80,7 @@ from .problem import ProblemDetails, ProblemError, make_problem
 from .transport import JsonDict
 
 __all__ = [
+    "EscalatedReplay",
     "IdempotencyError",
     "IdempotencyOutcome",
     "IdempotencyPolicy",
@@ -221,12 +227,36 @@ class Reservation:
     fingerprint: str
 
 
+class _RecordState(Enum):
+    IN_FLIGHT = "in_flight"
+    COMPLETED = "completed"
+    IN_DOUBT = "in_doubt"
+    REFUSED = "refused"
+    ESCALATED = "escalated"
+    NOT_RETAINED = "not_retained"
+
+
 @dataclass
 class _Record:
     payload_hash: str
-    state: str  # "in_flight" | "completed" | "in_doubt" | "refused" | "not_retained"
+    state: _RecordState
     result_json: str | None = None
     problem: ProblemDetails | None = None
+
+
+@dataclass(frozen=True)
+class EscalatedReplay:
+    """A recorded HITL escalation: executed, result held for approval.
+
+    The gateway returns ``result`` only when the replay carries a
+    second approval; without one it re-raises ``problem``. A result
+    too large to retain is None and an approved replay then settles
+    as not-retained instead of re-executing.
+    """
+
+    reservation: Reservation
+    problem: ProblemDetails
+    result: JsonDict | None
 
 
 class IdempotencyStore:
@@ -250,7 +280,9 @@ class IdempotencyStore:
     def __len__(self) -> int:
         return len(self._records)
 
-    def reserve(self, identity_token: str | None, key: str, digest: str) -> Reservation | JsonDict:
+    def reserve(
+        self, identity_token: str | None, key: str, digest: str
+    ) -> Reservation | JsonDict | EscalatedReplay:
         """Claim a key, or return the recorded result for a replay.
 
         Raises IdempotencyError for a payload mismatch, an in-flight
@@ -275,7 +307,7 @@ class IdempotencyStore:
                         ),
                         IdempotencyOutcome.REJECTED,
                     )
-                self._records[scope] = _Record(payload_hash=digest, state="in_flight")
+                self._records[scope] = _Record(payload_hash=digest, state=_RecordState.IN_FLIGHT)
                 return Reservation(
                     scope=scope, payload_hash=digest, fingerprint=key_fingerprint(key)
                 )
@@ -291,10 +323,10 @@ class IdempotencyStore:
                     ),
                     IdempotencyOutcome.CONFLICT,
                 )
-            if record.state == "completed" and record.result_json is not None:
+            if record.state is _RecordState.COMPLETED and record.result_json is not None:
                 parsed: JsonDict = json.loads(record.result_json)
                 return parsed
-            if record.state == "in_flight":
+            if record.state is _RecordState.IN_FLIGHT:
                 raise IdempotencyError(
                     make_problem(
                         "IDEMPOTENCY_IN_FLIGHT",
@@ -306,9 +338,20 @@ class IdempotencyStore:
                     ),
                     IdempotencyOutcome.IN_FLIGHT,
                 )
-            if record.state == "refused" and record.problem is not None:
+            if record.state is _RecordState.ESCALATED and record.problem is not None:
+                held: JsonDict | None = (
+                    json.loads(record.result_json) if record.result_json is not None else None
+                )
+                return EscalatedReplay(
+                    reservation=Reservation(
+                        scope=scope, payload_hash=digest, fingerprint=key_fingerprint(key)
+                    ),
+                    problem=record.problem,
+                    result=held,
+                )
+            if record.state is _RecordState.REFUSED and record.problem is not None:
                 raise IdempotencyError(record.problem, IdempotencyOutcome.REFUSED_AFTER_EXECUTION)
-            if record.state == "not_retained":
+            if record.state is _RecordState.NOT_RETAINED:
                 raise IdempotencyError(
                     make_problem(
                         "IDEMPOTENCY_RESULT_NOT_RETAINED",
@@ -331,8 +374,8 @@ class IdempotencyStore:
                 IdempotencyOutcome.IN_DOUBT,
             )
 
-    def complete(self, reservation: Reservation, result: JsonDict) -> None:
-        """Settle a reservation with the tokenized result to replay."""
+    def _retain(self, result: JsonDict) -> str | None:
+        """Canonical result text to hold, or None when not retainable."""
         try:
             if not isinstance(result, dict):
                 raise TypeError("result is not an object")
@@ -341,24 +384,65 @@ class IdempotencyStore:
             # A result that cannot round-trip through JSON cannot be
             # replayed faithfully; record executed-without-body rather
             # than replaying a mangled copy.
-            canonical = ""
+            return None
+        if not canonical or len(canonical) > self._policy.max_cached_result_chars:
+            return None
+        return canonical
+
+    def complete(self, reservation: Reservation, result: JsonDict) -> None:
+        """Settle a reservation with the tokenized result to replay."""
+        canonical = self._retain(result)
         with self._lock:
             record = self._records[reservation.scope]
-            if not canonical or len(canonical) > self._policy.max_cached_result_chars:
-                record.state = "not_retained"
+            if canonical is None:
+                record.state = _RecordState.NOT_RETAINED
                 record.result_json = None
             else:
-                record.state = "completed"
+                record.state = _RecordState.COMPLETED
                 record.result_json = canonical
 
     def refuse_after_execution(self, reservation: Reservation, problem: ProblemDetails) -> None:
         """Settle as executed-but-refused: replay re-raises, never re-sends."""
         with self._lock:
             record = self._records[reservation.scope]
-            record.state = "refused"
+            record.state = _RecordState.REFUSED
             record.problem = problem
+
+    def escalate_after_execution(
+        self, reservation: Reservation, problem: ProblemDetails, result: JsonDict
+    ) -> None:
+        """Settle as executed-but-escalated: result held for approval."""
+        canonical = self._retain(result)
+        with self._lock:
+            record = self._records[reservation.scope]
+            record.state = _RecordState.ESCALATED
+            record.problem = problem
+            record.result_json = canonical
+
+    def settle_escalated(self, reservation: Reservation) -> None:
+        """An approved replay consumed the escalation: settle final."""
+        with self._lock:
+            record = self._records[reservation.scope]
+            record.problem = None
+            record.state = (
+                _RecordState.COMPLETED
+                if record.result_json is not None
+                else _RecordState.NOT_RETAINED
+            )
+
+    def release(self, reservation: Reservation) -> None:
+        """Drop an in-flight record that provably never sent.
+
+        Only for failures before the transport call: the key is
+        freed so a same-key retry may execute for the first time.
+        A record in any other state is left untouched.
+        """
+        with self._lock:
+            record = self._records.get(reservation.scope)
+            if record is not None and record.state is _RecordState.IN_FLIGHT:
+                del self._records[reservation.scope]
 
     def mark_in_doubt(self, reservation: Reservation) -> None:
         """Settle as in-doubt after a transport failure: never re-send."""
         with self._lock:
-            self._records[reservation.scope].state = "in_doubt"
+            self._records[reservation.scope].state = _RecordState.IN_DOUBT

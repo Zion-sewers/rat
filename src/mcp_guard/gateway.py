@@ -117,6 +117,7 @@ from .escalation import (
 )
 from .fuzzer import Transport
 from .idempotency import (
+    EscalatedReplay,
     IdempotencyError,
     IdempotencyOutcome,
     IdempotencyPolicy,
@@ -1655,8 +1656,56 @@ class Gateway:
                     IdempotencyOutcome.REPLAYED, fingerprint, log_tool_name, caller_trust, target
                 )
                 return reserved
+            if isinstance(reserved, EscalatedReplay):
+                # Executed once, result held behind a HITL escalation.
+                # Without a second approval the replay re-raises the
+                # escalation; with one it returns the recorded result.
+                # Either way the transport is never called again, so
+                # the approval retry cannot re-execute the mutation.
+                if approval is None:
+                    self._record_idempotency(
+                        IdempotencyOutcome.REFUSED_AFTER_EXECUTION,
+                        fingerprint,
+                        log_tool_name,
+                        caller_trust,
+                        target,
+                    )
+                    raise IdempotencyError(
+                        reserved.problem, IdempotencyOutcome.REFUSED_AFTER_EXECUTION
+                    )
+                self._idempotency.settle_escalated(reserved.reservation)
+                if reserved.result is None:
+                    self._record_idempotency(
+                        IdempotencyOutcome.REPLAYED,
+                        fingerprint,
+                        log_tool_name,
+                        caller_trust,
+                        target,
+                    )
+                    raise IdempotencyError(
+                        make_problem(
+                            "IDEMPOTENCY_RESULT_NOT_RETAINED",
+                            "Idempotent result was not retained",
+                            409,
+                            "the original call executed but its result exceeded "
+                            "the retention bound; the duplicate was not sent",
+                        ),
+                        IdempotencyOutcome.REPLAYED,
+                    )
+                self._record_idempotency(
+                    IdempotencyOutcome.REPLAYED, fingerprint, log_tool_name, caller_trust, target
+                )
+                return reserved.result
             reservation = reserved
-        detokenized_args, resolved = self._tokenizer.detokenize_value(arguments)
+        try:
+            detokenized_args, resolved = self._tokenizer.detokenize_value(arguments)
+        except Exception:
+            # Failed before any send: free the key so a same-key
+            # retry can execute for the first time instead of
+            # reading a permanent in-flight conflict.
+            if reservation is not None:
+                self._idempotency.release(reservation)
+            raise
         if resolved:
             self._audit.record(
                 AuditKind.TOKEN_RESOLVED,
@@ -1695,140 +1744,51 @@ class Gateway:
         # high score, weak confidence — escalates for a second
         # approval instead of auto-blocking. The audit event records
         # both routings, so the disagreement is visible per scan.
-        scan = self._scanner.scan_message(
-            {
-                "role": "tool",
-                "content": json.dumps(result, ensure_ascii=False, sort_keys=True, default=str),
-            }
-        )
-        enforce = self._policy.inbound_scan.mode == "enforce"
-        effective_routing = scan.routing_decision
-        if (
-            effective_routing is RoutingDecision.BLOCK
-            and scan.calibrated_disposition is Disposition.ESCALATE
-        ):
-            effective_routing = RoutingDecision.HITL
-        if effective_routing is RoutingDecision.BLOCK and enforce:
-            self._audit.record(
-                AuditKind.INBOUND_SCAN,
-                log_tool_name,
-                caller_trust,
-                target,
-                scan_tier=scan.tier.value,
-                scan_score=scan.score,
-                scan_routing=scan.routing_decision.value,
-                scan_rules=scan.matched_rules,
-                scan_semantic_score=scan.semantic_score,
-                scan_semantic_review=scan.semantic_review,
-                scan_semantic_calls=scan.semantic_calls,
-                scan_semantic_cache_hit=scan.semantic_cache_hit,
-                scan_confidence=scan.confidence,
-                scan_disposition=scan.calibrated_disposition,
-                scan_reasoning_verdict=(
-                    scan.reasoning.verdict if scan.reasoning is not None else None
-                ),
-                identity=self._identity_token,
+        # Post-execution settle guarantee (rat #83): every path out
+        # of this block settles the reservation exactly once. A
+        # scanner/tokenizer/audit failure after the send settles
+        # in-doubt, never leaving a permanent in-flight record and
+        # never opening a same-key re-execution window.
+        settled = False
+        try:
+            scan = self._scanner.scan_message(
+                {
+                    "role": "tool",
+                    "content": json.dumps(result, ensure_ascii=False, sort_keys=True, default=str),
+                }
             )
-            blocked = InboundScanBlockedError(scan)
-            if reservation is not None:
-                self._idempotency.refuse_after_execution(reservation, blocked.problem)
-                self._record_idempotency(
-                    IdempotencyOutcome.REFUSED_AFTER_EXECUTION,
-                    reservation.fingerprint,
+            enforce = self._policy.inbound_scan.mode == "enforce"
+            effective_routing = scan.routing_decision
+            if (
+                effective_routing is RoutingDecision.BLOCK
+                and scan.calibrated_disposition is Disposition.ESCALATE
+            ):
+                effective_routing = RoutingDecision.HITL
+            if effective_routing is RoutingDecision.BLOCK and enforce:
+                self._audit.record(
+                    AuditKind.INBOUND_SCAN,
                     log_tool_name,
                     caller_trust,
                     target,
+                    scan_tier=scan.tier.value,
+                    scan_score=scan.score,
+                    scan_routing=scan.routing_decision.value,
+                    scan_rules=scan.matched_rules,
+                    scan_semantic_score=scan.semantic_score,
+                    scan_semantic_review=scan.semantic_review,
+                    scan_semantic_calls=scan.semantic_calls,
+                    scan_semantic_cache_hit=scan.semantic_cache_hit,
+                    scan_confidence=scan.confidence,
+                    scan_disposition=scan.calibrated_disposition,
+                    scan_reasoning_verdict=(
+                        scan.reasoning.verdict if scan.reasoning is not None else None
+                    ),
+                    identity=self._identity_token,
                 )
-            raise blocked
-        if effective_routing is RoutingDecision.HITL and enforce and approval is None:
-            self._audit.record(
-                AuditKind.INBOUND_SCAN,
-                log_tool_name,
-                caller_trust,
-                target,
-                scan_tier=scan.tier.value,
-                scan_score=scan.score,
-                scan_routing=scan.routing_decision.value,
-                scan_rules=scan.matched_rules,
-                scan_semantic_score=scan.semantic_score,
-                scan_semantic_review=scan.semantic_review,
-                scan_semantic_calls=scan.semantic_calls,
-                scan_semantic_cache_hit=scan.semantic_cache_hit,
-                scan_confidence=scan.confidence,
-                scan_disposition=scan.calibrated_disposition,
-                scan_reasoning_verdict=(
-                    scan.reasoning.verdict if scan.reasoning is not None else None
-                ),
-                identity=self._identity_token,
-            )
-            escalated = InboundScanEscalationError(scan)
-            if reservation is not None:
-                self._idempotency.refuse_after_execution(reservation, escalated.problem)
-                self._record_idempotency(
-                    IdempotencyOutcome.REFUSED_AFTER_EXECUTION,
-                    reservation.fingerprint,
-                    log_tool_name,
-                    caller_trust,
-                    target,
-                )
-            raise escalated
-        scan_approver = (
-            self._tokenizer.pseudonymize(approval.approver)
-            if approval is not None and effective_routing is RoutingDecision.HITL
-            else None
-        )
-        self._audit.record(
-            AuditKind.INBOUND_SCAN,
-            log_tool_name,
-            caller_trust,
-            target,
-            scan_tier=scan.tier.value,
-            scan_score=scan.score,
-            scan_routing=scan.routing_decision.value,
-            scan_rules=scan.matched_rules,
-            scan_semantic_score=scan.semantic_score,
-            scan_semantic_review=scan.semantic_review,
-            scan_semantic_calls=scan.semantic_calls,
-            scan_semantic_cache_hit=scan.semantic_cache_hit,
-            scan_confidence=scan.confidence,
-            scan_disposition=scan.calibrated_disposition,
-            scan_reasoning_verdict=(scan.reasoning.verdict if scan.reasoning is not None else None),
-            approver=scan_approver,
-            identity=self._identity_token,
-        )
-        # Concealment scan (rat #75): the redundant-code detector over
-        # the same canonical JSON text, before tokenization. The
-        # privileged set is the explicitly HIGH-listed tools plus the
-        # tool just called when it is HIGH — the result of a privileged
-        # call is where wrapped sabotage-adjacent code arrives. A
-        # CONCEALMENT_SCAN event is recorded only when the check trips;
-        # in enforce mode the result never reaches the model.
-        privileged = frozenset(
-            name for name, level in self._policy.tools.items() if level is TrustLevel.HIGH
-        )
-        if target is TrustLevel.HIGH:
-            privileged = privileged | {tool_name}
-        concealment = self._concealment_scanner.scan_artifact(
-            json.dumps(result, ensure_ascii=False, sort_keys=True, default=str),
-            privileged,
-        )
-        if concealment is not None and concealment.tripped:
-            self._audit.record(
-                AuditKind.CONCEALMENT_SCAN,
-                log_tool_name,
-                caller_trust,
-                target,
-                concealment_technique="redundant-code",
-                concealment_rules=("concealment-redundant-code",),
-                concealment_ratio=concealment.ratio,
-                identity=self._identity_token,
-            )
-            if self._policy.concealment.mode == "enforce":
-                concealment_blocked = ConcealmentBlockedError(concealment)
+                blocked = InboundScanBlockedError(scan)
                 if reservation is not None:
-                    self._idempotency.refuse_after_execution(
-                        reservation, concealment_blocked.problem
-                    )
+                    self._idempotency.refuse_after_execution(reservation, blocked.problem)
+                    settled = True
                     self._record_idempotency(
                         IdempotencyOutcome.REFUSED_AFTER_EXECUTION,
                         reservation.fingerprint,
@@ -1836,51 +1796,170 @@ class Gateway:
                         caller_trust,
                         target,
                     )
-                raise concealment_blocked
-        tokenized_result, applied = self._tokenizer.tokenize_value(result)
-        if applied:
-            kinds = tuple(sorted({a.kind.value for a in applied}))
+                raise blocked
+            if effective_routing is RoutingDecision.HITL and enforce and approval is None:
+                self._audit.record(
+                    AuditKind.INBOUND_SCAN,
+                    log_tool_name,
+                    caller_trust,
+                    target,
+                    scan_tier=scan.tier.value,
+                    scan_score=scan.score,
+                    scan_routing=scan.routing_decision.value,
+                    scan_rules=scan.matched_rules,
+                    scan_semantic_score=scan.semantic_score,
+                    scan_semantic_review=scan.semantic_review,
+                    scan_semantic_calls=scan.semantic_calls,
+                    scan_semantic_cache_hit=scan.semantic_cache_hit,
+                    scan_confidence=scan.confidence,
+                    scan_disposition=scan.calibrated_disposition,
+                    scan_reasoning_verdict=(
+                        scan.reasoning.verdict if scan.reasoning is not None else None
+                    ),
+                    identity=self._identity_token,
+                )
+                escalated = InboundScanEscalationError(scan)
+                if reservation is not None:
+                    # Not a refusal: hold the tokenized result so the
+                    # approved same-key retry returns it without
+                    # re-executing the mutation.
+                    held_result, _ = self._tokenizer.tokenize_value(result)
+                    self._idempotency.escalate_after_execution(
+                        reservation, escalated.problem, cast("JsonDict", held_result)
+                    )
+                    settled = True
+                    self._record_idempotency(
+                        IdempotencyOutcome.REFUSED_AFTER_EXECUTION,
+                        reservation.fingerprint,
+                        log_tool_name,
+                        caller_trust,
+                        target,
+                    )
+                raise escalated
+            scan_approver = (
+                self._tokenizer.pseudonymize(approval.approver)
+                if approval is not None and effective_routing is RoutingDecision.HITL
+                else None
+            )
             self._audit.record(
-                AuditKind.PII_TOKENIZED,
+                AuditKind.INBOUND_SCAN,
                 log_tool_name,
                 caller_trust,
                 target,
-                token_kinds=kinds,
-                token_count=len(applied),
+                scan_tier=scan.tier.value,
+                scan_score=scan.score,
+                scan_routing=scan.routing_decision.value,
+                scan_rules=scan.matched_rules,
+                scan_semantic_score=scan.semantic_score,
+                scan_semantic_review=scan.semantic_review,
+                scan_semantic_calls=scan.semantic_calls,
+                scan_semantic_cache_hit=scan.semantic_cache_hit,
+                scan_confidence=scan.confidence,
+                scan_disposition=scan.calibrated_disposition,
+                scan_reasoning_verdict=(
+                    scan.reasoning.verdict if scan.reasoning is not None else None
+                ),
+                approver=scan_approver,
                 identity=self._identity_token,
             )
-        _, response_id = self._transport.last_exchange()
-        request_id: int | str | None = None
-        if isinstance(response_id, (int, str)):
-            request_id = response_id
-            self._last_response_id = response_id
-        # The response id is server-echoed text (rat #69, round-3
-        # fix-forward): a string id is tokenized before it reaches the
-        # audit log, the same way the report scrubs request ids. An int
-        # id passes through unchanged; the raw id is kept only in
-        # _last_response_id for last_exchange correlation.
-        log_request_id: int | str | None = request_id
-        if isinstance(log_request_id, str):
-            log_request_id, _ = self._tokenizer.tokenize_text(log_request_id)
-        self._audit.record(
-            AuditKind.CALL_ALLOWED,
-            log_tool_name,
-            caller_trust,
-            target,
-            request_id=log_request_id,
-            identity=self._identity_token,
-        )
-        final_result = cast("JsonDict", tokenized_result)
-        if reservation is not None:
-            self._idempotency.complete(reservation, final_result)
-            self._record_idempotency(
-                IdempotencyOutcome.EXECUTED,
-                reservation.fingerprint,
+            # Concealment scan (rat #75): the redundant-code detector over
+            # the same canonical JSON text, before tokenization. The
+            # privileged set is the explicitly HIGH-listed tools plus the
+            # tool just called when it is HIGH — the result of a privileged
+            # call is where wrapped sabotage-adjacent code arrives. A
+            # CONCEALMENT_SCAN event is recorded only when the check trips;
+            # in enforce mode the result never reaches the model.
+            privileged = frozenset(
+                name for name, level in self._policy.tools.items() if level is TrustLevel.HIGH
+            )
+            if target is TrustLevel.HIGH:
+                privileged = privileged | {tool_name}
+            concealment = self._concealment_scanner.scan_artifact(
+                json.dumps(result, ensure_ascii=False, sort_keys=True, default=str),
+                privileged,
+            )
+            if concealment is not None and concealment.tripped:
+                self._audit.record(
+                    AuditKind.CONCEALMENT_SCAN,
+                    log_tool_name,
+                    caller_trust,
+                    target,
+                    concealment_technique="redundant-code",
+                    concealment_rules=("concealment-redundant-code",),
+                    concealment_ratio=concealment.ratio,
+                    identity=self._identity_token,
+                )
+                if self._policy.concealment.mode == "enforce":
+                    concealment_blocked = ConcealmentBlockedError(concealment)
+                    if reservation is not None:
+                        self._idempotency.refuse_after_execution(
+                            reservation, concealment_blocked.problem
+                        )
+                        settled = True
+                        self._record_idempotency(
+                            IdempotencyOutcome.REFUSED_AFTER_EXECUTION,
+                            reservation.fingerprint,
+                            log_tool_name,
+                            caller_trust,
+                            target,
+                        )
+                    raise concealment_blocked
+            tokenized_result, applied = self._tokenizer.tokenize_value(result)
+            if applied:
+                kinds = tuple(sorted({a.kind.value for a in applied}))
+                self._audit.record(
+                    AuditKind.PII_TOKENIZED,
+                    log_tool_name,
+                    caller_trust,
+                    target,
+                    token_kinds=kinds,
+                    token_count=len(applied),
+                    identity=self._identity_token,
+                )
+            _, response_id = self._transport.last_exchange()
+            request_id: int | str | None = None
+            if isinstance(response_id, (int, str)):
+                request_id = response_id
+                self._last_response_id = response_id
+            # The response id is server-echoed text (rat #69, round-3
+            # fix-forward): a string id is tokenized before it reaches the
+            # audit log, the same way the report scrubs request ids. An int
+            # id passes through unchanged; the raw id is kept only in
+            # _last_response_id for last_exchange correlation.
+            log_request_id: int | str | None = request_id
+            if isinstance(log_request_id, str):
+                log_request_id, _ = self._tokenizer.tokenize_text(log_request_id)
+            self._audit.record(
+                AuditKind.CALL_ALLOWED,
                 log_tool_name,
                 caller_trust,
                 target,
+                request_id=log_request_id,
+                identity=self._identity_token,
             )
-        return final_result
+            final_result = cast("JsonDict", tokenized_result)
+            if reservation is not None:
+                self._idempotency.complete(reservation, final_result)
+                settled = True
+                self._record_idempotency(
+                    IdempotencyOutcome.EXECUTED,
+                    reservation.fingerprint,
+                    log_tool_name,
+                    caller_trust,
+                    target,
+                )
+            return final_result
+        except Exception:
+            if reservation is not None and not settled:
+                self._idempotency.mark_in_doubt(reservation)
+                self._record_idempotency(
+                    IdempotencyOutcome.IN_DOUBT,
+                    reservation.fingerprint,
+                    log_tool_name,
+                    caller_trust,
+                    target,
+                )
+            raise
 
     def last_exchange(self) -> tuple[JsonDict | None, Any]:
         """Flight recorder, redacted by design: no envelope, only the
