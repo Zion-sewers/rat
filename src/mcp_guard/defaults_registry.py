@@ -3929,6 +3929,126 @@ DEFAULTS: list[Default] = [
         ),
         location="src/mcp_guard/cli.py",
     ),
+    # --- cold_tool.py + cli cold-triage (rat #86) -------------------------
+    Default(
+        id="cold_tool:_check_unit:param:allow_zero",
+        kind="param-default",
+        value="True",
+        rationale=(
+            "Unit-interval checks include zero by default because most "
+            "rates and floors legitimately reach zero; the one strict "
+            "caller (activation threshold) opts out explicitly."
+        ),
+        location="src/mcp_guard/cold_tool.py",
+    ),
+    Default(
+        id="cold_tool:_opt_num:~key",
+        kind="dict-fallback",
+        value="None",
+        rationale=(
+            "An absent optional timestamp means not recorded, which "
+            "triage reports as unknown dormancy rather than inventing "
+            "an activation time."
+        ),
+        location="src/mcp_guard/cold_tool.py",
+    ),
+    Default(
+        id="cold_tool:_req_int:~key",
+        kind="dict-fallback",
+        value="None",
+        rationale=(
+            "A missing required integer field reads as None and fails "
+            "the type check, so a malformed record exits 2 instead of "
+            "defaulting a count to zero."
+        ),
+        location="src/mcp_guard/cold_tool.py",
+    ),
+    Default(
+        id="cold_tool:_req_list:~key",
+        kind="dict-fallback",
+        value="None",
+        rationale=(
+            "A missing required list field reads as None and fails "
+            "the type check, so absent windows or confidences cannot "
+            "silently become empty evidence."
+        ),
+        location="src/mcp_guard/cold_tool.py",
+    ),
+    Default(
+        id="cold_tool:_req_num:~key",
+        kind="dict-fallback",
+        value="None",
+        rationale=(
+            "A missing required numeric field reads as None and fails "
+            "the type check, so a malformed record exits 2 instead of "
+            "defaulting a timestamp or rate."
+        ),
+        location="src/mcp_guard/cold_tool.py",
+    ),
+    Default(
+        id="cold_tool:_req_str:~key",
+        kind="dict-fallback",
+        value="None",
+        rationale=(
+            "A missing required string field reads as None and fails "
+            "the type check, so an unnamed actor cannot be triaged."
+        ),
+        location="src/mcp_guard/cold_tool.py",
+    ),
+    Default(
+        id="cold_tool:parse_triage_record:dormancy_episodes",
+        kind="dict-fallback",
+        value="[]",
+        rationale=(
+            "Absent dormancy episodes mean none recorded; reactivation "
+            "is then reported as unmeasured, never as zero successes."
+        ),
+        location="src/mcp_guard/cold_tool.py",
+    ),
+    Default(
+        id="cold_tool:parse_triage_record:drill_audit",
+        kind="dict-fallback",
+        value="None",
+        rationale=(
+            "An absent drill audit is a missing audit: triage "
+            "abstains with insufficient evidence and remediation "
+            "stays unauthorized."
+        ),
+        location="src/mcp_guard/cold_tool.py",
+    ),
+    Default(
+        id="cold_tool:parse_triage_record:first_reappearance_success",
+        kind="dict-fallback",
+        value="None",
+        rationale=(
+            "An absent first-reappearance outcome means the episode "
+            "is still open; DormancyEpisode rejects it paired with a "
+            "reappearance time."
+        ),
+        location="src/mcp_guard/cold_tool.py",
+    ),
+    Default(
+        id="cold_tool:parse_triage_record:traffic_audit",
+        kind="dict-fallback",
+        value="None",
+        rationale=(
+            "An absent traffic audit is a missing audit: triage "
+            "abstains with insufficient evidence and remediation "
+            "stays unauthorized."
+        ),
+        location="src/mcp_guard/cold_tool.py",
+    ),
+    Default(
+        id="cli:_run_cold_triage:except:(OSError, TypeError, ValueError)",
+        kind="except-path",
+        value="(OSError, TypeError, ValueError)",
+        rationale=(
+            "Unreadable or malformed triage input exits 2 with no "
+            "decision printed, so a broken record can never read as "
+            "a preserve or remediate verdict in CI."
+        ),
+        location="src/mcp_guard/cli.py",
+    ),
 ]
 
 BY_ID: dict[str, Default] = {d.id: d for d in DEFAULTS}
