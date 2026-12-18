@@ -118,9 +118,14 @@ _FORBIDDEN_TOOL_TOKENS = frozenset(
         "spawn",
         "network",
         "url",
+        "eval",
+        "execute",
+        "interpreter",
     }
 )
-_TOKEN_SPLIT = re.compile(r"[^a-z0-9]+")
+# CamelCase-aware: runShell / httpGet / execCommand must tokenize to
+# their shell/egress words, not slip past as one opaque token.
+_TOKEN_RE = re.compile(r"[A-Z]+(?=[A-Z][a-z])|[A-Z]?[a-z]+|[0-9]+")
 
 
 class MediationError(Exception):
@@ -183,7 +188,7 @@ class OperationBinding:
                 raise ValueError(f"operation binding {label} must be a non-empty string")
         if not isinstance(self.access, Access):
             raise TypeError("operation binding access must be an Access")
-        tokens = {t for t in _TOKEN_SPLIT.split(self.tool.lower()) if t}
+        tokens = {t.lower() for t in _TOKEN_RE.findall(self.tool)}
         forbidden = tokens & _FORBIDDEN_TOOL_TOKENS
         if forbidden:
             raise ValueError(
@@ -250,11 +255,13 @@ class ContextFinding:
 def _encodings(secret: str) -> tuple[tuple[str, str], ...]:
     raw = secret.encode("utf-8")
     b64 = base64.b64encode(raw).decode("ascii")
+    b64url = base64.urlsafe_b64encode(raw).decode("ascii")
     return (
         ("plain", secret),
         ("base64", b64),
         ("base64-unpadded", b64.rstrip("=")),
-        ("base64url", base64.urlsafe_b64encode(raw).decode("ascii")),
+        ("base64url", b64url),
+        ("base64url-unpadded", b64url.rstrip("=")),
         ("hex", binascii.hexlify(raw).decode("ascii")),
         ("hex-upper", binascii.hexlify(raw).decode("ascii").upper()),
         ("url-quoted", urllib.parse.quote(secret, safe="")),
@@ -308,6 +315,16 @@ class CredentialVault:
                     return ContextFinding(credential=name, path="$", encoding=encoding)
         return None
 
+    def safe_label(self, text: str) -> str:
+        """``text`` if it carries no registered material, else a fixed
+        placeholder. Agent-supplied strings (a denied tool name, a
+        context key) must pass through here before they reach the
+        audit log, an error message, or a finding path: those records
+        are durable and other readers consume them."""
+        if self.find_in_text(text) is not None:
+            return "<redacted>"
+        return text
+
     def audit_context(self, context: object) -> tuple[ContextFinding, ...]:
         """Verify no credential material is reachable from an agent
         context: walk mappings/sequences/strings recursively and
@@ -323,16 +340,27 @@ class CredentialVault:
                             findings.append(
                                 ContextFinding(credential=name, path=path, encoding=encoding)
                             )
+            elif isinstance(value, (bytes, bytearray)):
+                raw = bytes(value)
+                for name, secret in self._secrets.items():
+                    for encoding, needle in _encodings(secret):
+                        if needle and needle.encode("utf-8") in raw:
+                            findings.append(
+                                ContextFinding(credential=name, path=path, encoding=encoding)
+                            )
             elif isinstance(value, Mapping):
                 for key, item in value.items():
                     walk(key, f"{path}.<key>")
-                    walk(
-                        item,
-                        f"{path}.{key}" if isinstance(key, str) else f"{path}.<value>",
-                    )
+                    # The path is part of the finding, so a key carrying
+                    # credential material must never be copied into it.
+                    label = self.safe_label(key) if isinstance(key, str) else "<value>"
+                    walk(item, f"{path}.{label}")
             elif isinstance(value, (list, tuple)):
                 for index, item in enumerate(value):
                     walk(item, f"{path}[{index}]")
+            elif isinstance(value, (set, frozenset)):
+                for item in value:
+                    walk(item, f"{path}.<item>")
 
         walk(context, "$")
         return tuple(findings)
@@ -438,10 +466,20 @@ class MediationConfig:
 
         Shape: {"allow_write": false, "operations": [{"tool": ...,
         "credential": ..., "credential_env": ..., "argument_field":
-        ..., "access": "read"|"write"}]}
+        ..., "server": ..., "access": "read"|"write"}]}
+
+        Unknown keys are refused, not ignored: a misspelled
+        ``allow_wirte`` or ``acces`` must fail at load, never silently
+        downgrade a declaration toward permissive.
         """
         if not isinstance(data, Mapping):
             raise TypeError("mediation config must be a JSON object")
+        unknown_top = sorted(str(key) for key in data if key not in ("allow_write", "operations"))
+        if unknown_top:
+            raise ValueError(
+                f"mediation config has unknown key(s) {unknown_top}; "
+                "valid keys are 'allow_write' and 'operations'"
+            )
         allow_write = data.get("allow_write", False)
         if not isinstance(allow_write, bool):
             raise TypeError("mediation config 'allow_write' must be a boolean")
@@ -451,9 +489,28 @@ class MediationConfig:
         vault = CredentialVault()
         bindings: list[OperationBinding] = []
         env_by_credential: dict[str, str] = {}
-        for entry in operations:
+        for index, entry in enumerate(operations):
             if not isinstance(entry, Mapping):
                 raise TypeError("mediation config operations must be objects")
+            unknown_op = sorted(
+                str(key)
+                for key in entry
+                if key
+                not in (
+                    "tool",
+                    "credential",
+                    "credential_env",
+                    "argument_field",
+                    "server",
+                    "access",
+                )
+            )
+            if unknown_op:
+                raise ValueError(
+                    f"mediation operation {index} has unknown key(s) {unknown_op}; "
+                    "valid keys are tool, credential, credential_env, "
+                    "argument_field, server, and access"
+                )
             tool = entry.get("tool")
             credential = entry.get("credential")
             credential_env = entry.get("credential_env")
@@ -473,7 +530,7 @@ class MediationConfig:
                 or not server
             ):
                 raise ValueError(
-                    "mediation operation needs string tool, credential, "
+                    f"mediation operation {index} needs string tool, credential, "
                     "credential_env, argument_field, and server"
                 )
             try:
@@ -524,6 +581,7 @@ class MediatedTransport:
         self._inner = inner
         self._config = config
         self._server = server
+        self._validated = False
 
     @property
     def config(self) -> MediationConfig:
@@ -549,6 +607,7 @@ class MediatedTransport:
         discover a tool it cannot call, nor a slot it must not fill."""
         inner_tools = self._inner.list_tools()
         self._validate_bindings(inner_tools)
+        self._validated = True
         listed: list[JsonDict] = []
         for tool in inner_tools:
             name = tool.get("name")
@@ -591,8 +650,12 @@ class MediatedTransport:
     def _validate_bindings(self, inner_tools: list[JsonDict]) -> None:
         """Fail closed, diagnosably, when a binding for this server
         names a tool the server does not offer or a credential field
-        its schema does not declare: a typo must surface at listing,
-        not as a silent absence or a secret in server logs."""
+        its schema does not declare: a typo must surface before any
+        injection, not as a silent absence or a secret in server
+        logs. Runs at listing and again before the first call, so a
+        caller that never lists cannot bypass it. A bound tool with
+        no declared schema properties fails closed too: absence of a
+        schema is not evidence the field is declared."""
         by_name: dict[str, JsonDict] = {}
         for tool in inner_tools:
             name = tool.get("name")
@@ -606,26 +669,31 @@ class MediatedTransport:
                     f"by server {self._server!r}; refusing to start mediated"
                 )
             schema = bound_tool.get("inputSchema")
-            if isinstance(schema, dict):
-                properties = schema.get("properties")
-                if isinstance(properties, dict) and binding.argument_field not in properties:
-                    raise MediationError(
-                        f"mediation binding field {binding.argument_field!r} is "
-                        f"not in the schema of tool {binding.tool!r} on server "
-                        f"{self._server!r}; refusing to inject into an "
-                        "undeclared field"
-                    )
+            properties = schema.get("properties") if isinstance(schema, dict) else None
+            if not isinstance(properties, dict) or binding.argument_field not in properties:
+                raise MediationError(
+                    f"mediation binding field {binding.argument_field!r} is "
+                    f"not in the schema of tool {binding.tool!r} on server "
+                    f"{self._server!r}; refusing to inject into an "
+                    "undeclared field"
+                )
 
     def call_tool(self, tool_name: str, arguments: JsonDict) -> JsonDict:
         audit = self._config.audit
         vault = self._config.vault
+        # The tool name is agent-supplied: it reaches the audit log and
+        # error messages only through safe_label, so material supplied
+        # as a tool name is never persisted into a durable record.
+        safe_tool = vault.safe_label(tool_name)
         binding = self._config.policy.binding_for(self._server, tool_name)
         if binding is None:
-            audit.record(tool_name, None, None, MediationOutcome.DENIED_NOT_IN_SET)
-            raise MediationDeniedError(f"tool {tool_name!r} is not in the mediated fixed tool set")
+            audit.record(safe_tool, None, None, MediationOutcome.DENIED_NOT_IN_SET)
+            raise MediationDeniedError(
+                f"tool {safe_tool!r} is not in the mediated fixed tool set"
+            )
         if binding.argument_field in arguments:
             audit.record(
-                tool_name,
+                safe_tool,
                 binding.credential,
                 binding.access,
                 MediationOutcome.DENIED_FIELD_OVERRIDE,
@@ -637,7 +705,7 @@ class MediatedTransport:
         agent_findings = vault.audit_context(arguments)
         if agent_findings:
             audit.record(
-                tool_name,
+                safe_tool,
                 binding.credential,
                 binding.access,
                 MediationOutcome.DENIED_AGENT_CREDENTIAL,
@@ -647,38 +715,53 @@ class MediatedTransport:
                 f"({agent_findings[0].credential!r}, {agent_findings[0].encoding}); "
                 "the call is refused and the material was not forwarded"
             )
+        if not self._validated:
+            # Listing is not a precondition callers can be trusted to
+            # have run: validate bindings against the server listing
+            # before the first injection, or a field typo sends the
+            # secret into an undeclared field.
+            self._validate_bindings(self._inner.list_tools())
+            self._validated = True
         injected = vault._inject(binding.credential, arguments, binding.argument_field)
         try:
             result = self._inner.call_tool(tool_name, injected)
         except Exception as exc:  # noqa: BLE001 - any inner failure is wrapped, message withheld
             audit.record(
-                tool_name,
+                safe_tool,
                 binding.credential,
                 binding.access,
                 MediationOutcome.CALL_ERROR,
             )
             raise MediatedCallError(
-                f"mediated call to {tool_name!r} failed ({type(exc).__name__}); "
+                f"mediated call to {safe_tool!r} failed ({type(exc).__name__}); "
                 "the server error text is withheld at the mediation boundary"
             ) from None
         leak = vault.audit_context(result)
         if leak:
             audit.record(
-                tool_name,
+                safe_tool,
                 binding.credential,
                 binding.access,
                 MediationOutcome.LEAK_BLOCKED,
             )
             raise CredentialLeakError(
-                f"result of {tool_name!r} contained registered credential "
+                f"result of {safe_tool!r} contained registered credential "
                 f"material ({leak[0].credential!r}, {leak[0].encoding}); "
                 "the result was withheld whole"
             )
-        audit.record(tool_name, binding.credential, binding.access, MediationOutcome.ALLOWED)
+        audit.record(safe_tool, binding.credential, binding.access, MediationOutcome.ALLOWED)
         return result
 
     def last_exchange(self) -> tuple[JsonDict | None, object]:
         """Withhold the envelope: it carries the injected credential.
-        Only the response id crosses back, as at the gateway."""
+        The response id crosses back only after the same scan results
+        get: a server that received the credential could otherwise
+        echo it back as its JSON-RPC response id, unscanned."""
         _, response_id = self._inner.last_exchange()
+        leak = self._config.vault.audit_context(response_id)
+        if leak:
+            self._config.audit.record(
+                "last_exchange", leak[0].credential, None, MediationOutcome.LEAK_BLOCKED
+            )
+            return None, None
         return None, response_id
