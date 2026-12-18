@@ -2660,14 +2660,15 @@ DEFAULTS: list[Default] = [
         location="src/mcp_guard/cli.py",
     ),
     Default(
-        id="cli:_handle_gateway_line:except:(TrustDeniedError, EscalationRequiredError, IdentityError, ConcealmentBlockedError, SideTaskDeniedError)",
+        id="cli:_handle_gateway_line:except:(TrustDeniedError, EscalationRequiredError, IdentityError, ConcealmentBlockedError, SideTaskDeniedError, MediationError)",
         kind="except-path",
-        value="(TrustDeniedError, EscalationRequiredError, IdentityError, ConcealmentBlockedError, SideTaskDeniedError)",
+        value="(TrustDeniedError, EscalationRequiredError, IdentityError, ConcealmentBlockedError, SideTaskDeniedError, MediationError)",
         rationale=(
             "An identity-denied call prints the same denied line (with "
             "the audit delta carrying the identity event) as a trust "
-            "denial, and a concealment-denied call prints the same line "
-            "with the concealment_scan event: a refused call is a "
+            "denial, a concealment-denied call prints the same line "
+            "with the concealment_scan event, and a mediation-denied "
+            "call (rat #82) prints the same line: a refused call is a "
             "per-request denial, never a dead session."
         ),
         location="src/mcp_guard/cli.py",
@@ -3726,6 +3727,183 @@ DEFAULTS: list[Default] = [
             "into an implicit sanitization."
         ),
         location="src/mcp_guard/trust_chain.py",
+    ),
+    # --- mediation.py: credential mediation (rat #82) -------------------
+    Default(
+        id="mediation:CredentialVault._inject:~credential",
+        kind="dict-fallback",
+        value="None",
+        rationale=(
+            "An unregistered credential name resolves to absence and injection refuses: mediation never invents credential material."
+        ),
+        location="src/mcp_guard/mediation.py",
+    ),
+    Default(
+        id="mediation:MediatedTransport._validate_bindings:inputSchema",
+        kind="dict-fallback",
+        value="None",
+        rationale=(
+            "A tool without a schema skips the field check: absence of a declared schema is not proof the field is wrong, and the tool-existence check still applies."
+        ),
+        location="src/mcp_guard/mediation.py",
+    ),
+    Default(
+        id="mediation:MediatedTransport._validate_bindings:name",
+        kind="dict-fallback",
+        value="None",
+        rationale=(
+            "A nameless tool entry cannot satisfy a binding: it is skipped, so a bound tool missing by name fails closed at listing."
+        ),
+        location="src/mcp_guard/mediation.py",
+    ),
+    Default(
+        id="mediation:MediatedTransport._validate_bindings:properties",
+        kind="dict-fallback",
+        value="None",
+        rationale=(
+            "A schema without properties skips the field check for the same reason as a missing schema; declared properties are checked exactly."
+        ),
+        location="src/mcp_guard/mediation.py",
+    ),
+    Default(
+        id="mediation:MediatedTransport._validate_bindings:~binding.tool",
+        kind="dict-fallback",
+        value="None",
+        rationale=(
+            "A bound tool absent from the server listing resolves to absence and listing refuses: a typo fails closed, never silently unmediated."
+        ),
+        location="src/mcp_guard/mediation.py",
+    ),
+    Default(
+        id="mediation:MediatedTransport.call_tool:except:Exception",
+        kind="except-path",
+        value="Exception",
+        rationale=(
+            "Any inner transport failure is wrapped to the exception type name only, because the original message may echo the injected credential. BaseException propagates."
+        ),
+        location="src/mcp_guard/mediation.py",
+    ),
+    Default(
+        id="mediation:MediatedTransport.list_tools:inputSchema",
+        kind="dict-fallback",
+        value="None",
+        rationale=(
+            "A tool without a schema lists unchanged apart from fixed-set filtering: there is no credential field slot to strip."
+        ),
+        location="src/mcp_guard/mediation.py",
+    ),
+    Default(
+        id="mediation:MediatedTransport.list_tools:name",
+        kind="dict-fallback",
+        value="None",
+        rationale=(
+            "A nameless tool is not in the fixed set and is not listed: the agent discovers only callable mediated tools."
+        ),
+        location="src/mcp_guard/mediation.py",
+    ),
+    Default(
+        id="mediation:MediatedTransport.list_tools:properties",
+        kind="dict-fallback",
+        value="None",
+        rationale=(
+            "A schema without properties has no credential field to strip; declared properties are filtered exactly."
+        ),
+        location="src/mcp_guard/mediation.py",
+    ),
+    Default(
+        id="mediation:MediatedTransport.list_tools:required",
+        kind="dict-fallback",
+        value="None",
+        rationale=("A schema without a required list needs no credential-field removal from it."),
+        location="src/mcp_guard/mediation.py",
+    ),
+    Default(
+        id="mediation:MediationConfig.from_mapping:access",
+        kind="dict-fallback",
+        value="'read'",
+        rationale=(
+            "Read is the default access: agent lanes are read-mostly, and WRITE requires both an explicit per-operation declaration and the allow_write opt-in."
+        ),
+        location="src/mcp_guard/mediation.py",
+    ),
+    Default(
+        id="mediation:MediationConfig.from_mapping:allow_write",
+        kind="dict-fallback",
+        value="False",
+        rationale=(
+            "Write access is off unless the operator opts in explicitly in the mediation file."
+        ),
+        location="src/mcp_guard/mediation.py",
+    ),
+    Default(
+        id="mediation:MediationConfig.from_mapping:argument_field",
+        kind="dict-fallback",
+        value="None",
+        rationale=(
+            "A missing argument field is a malformed operation and load refuses: the mediator must own a named field."
+        ),
+        location="src/mcp_guard/mediation.py",
+    ),
+    Default(
+        id="mediation:MediationConfig.from_mapping:credential",
+        kind="dict-fallback",
+        value="None",
+        rationale=(
+            "A missing credential name is malformed and load refuses rather than binding an unnamed secret."
+        ),
+        location="src/mcp_guard/mediation.py",
+    ),
+    Default(
+        id="mediation:MediationConfig.from_mapping:credential_env",
+        kind="dict-fallback",
+        value="None",
+        rationale=(
+            "A missing credential_env is malformed and load refuses: secrets resolve only from a named environment variable."
+        ),
+        location="src/mcp_guard/mediation.py",
+    ),
+    Default(
+        id="mediation:MediationConfig.from_mapping:except:ValueError",
+        kind="except-path",
+        value="ValueError",
+        rationale=(
+            "An unknown access string is re-raised as a mediation-specific ValueError naming the valid values, never the rejected text."
+        ),
+        location="src/mcp_guard/mediation.py",
+    ),
+    Default(
+        id="mediation:MediationConfig.from_mapping:operations",
+        kind="dict-fallback",
+        value="None",
+        rationale=(
+            "A mediation file without operations is malformed and load refuses: an empty fixed set would silently mediate nothing."
+        ),
+        location="src/mcp_guard/mediation.py",
+    ),
+    Default(
+        id="mediation:MediationConfig.from_mapping:server",
+        kind="dict-fallback",
+        value="None",
+        rationale=(
+            "A missing server is malformed and load refuses: a credential must never be injectable into a same-named tool on any server."
+        ),
+        location="src/mcp_guard/mediation.py",
+    ),
+    Default(
+        id="mediation:MediationConfig.from_mapping:tool",
+        kind="dict-fallback",
+        value="None",
+        rationale=("A missing tool name is malformed and load refuses."),
+        location="src/mcp_guard/mediation.py",
+    ),
+    Default(
+        id="mediation:MediationConfig.from_mapping:~credential_env",
+        kind="dict-fallback",
+        value="None",
+        rationale=(
+            "A named environment variable that is unset resolves to absence and load refuses, naming the variable only: the session never starts unmediated by accident."
+        ),
+        location="src/mcp_guard/mediation.py",
     ),
 ]
 
