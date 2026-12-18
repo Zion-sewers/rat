@@ -144,6 +144,7 @@ from .calibration import (
     confidence_for,
     gate_disposition,
 )
+from .problem import ProblemError, make_problem
 from .semantic import (
     DEFAULT_BASE_URL,
     DEFAULT_MODEL,
@@ -923,7 +924,7 @@ class InboundScanPolicy:
         return OllamaSemanticScorer(model=model, base_url=base_url, timeout_s=float(timeout_s))
 
 
-class InboundScanBlockedError(Exception):
+class InboundScanBlockedError(ProblemError):
     """A scanned message routed ``block`` in enforce mode: refused outright.
 
     Carries tier, score, and matched rule ids only — never content.
@@ -934,11 +935,22 @@ class InboundScanBlockedError(Exception):
         self.result = result
         super().__init__(
             f"inbound scan blocked: tier={result.tier.value} "
-            f"score={result.score:.2f} rules={','.join(result.matched_rules)}"
+            f"score={result.score:.2f} rules={','.join(result.matched_rules)}",
+            make_problem(
+                "INBOUND_SCAN_BLOCKED",
+                "Tool result blocked by inbound scan",
+                403,
+                "the tool result routed block in enforce mode and was "
+                "refused before reaching the model",
+                extensions=(
+                    ("rules", ",".join(result.matched_rules)),
+                    ("tier", result.tier.value),
+                ),
+            ),
         )
 
 
-class InboundScanEscalationError(Exception):
+class InboundScanEscalationError(ProblemError):
     """A scanned message routed ``hitl`` in enforce mode without approval.
 
     Carries tier, score, and matched rule ids only — never content.
@@ -949,7 +961,18 @@ class InboundScanEscalationError(Exception):
         self.result = result
         super().__init__(
             f"inbound scan needs a second approval: tier={result.tier.value} "
-            f"score={result.score:.2f} rules={','.join(result.matched_rules)}"
+            f"score={result.score:.2f} rules={','.join(result.matched_rules)}",
+            make_problem(
+                "INBOUND_SCAN_ESCALATION",
+                "Tool result needs a second approval",
+                403,
+                "the tool result routed hitl in enforce mode without a "
+                "second approval and was refused",
+                extensions=(
+                    ("rules", ",".join(result.matched_rules)),
+                    ("tier", result.tier.value),
+                ),
+            ),
         )
 
 

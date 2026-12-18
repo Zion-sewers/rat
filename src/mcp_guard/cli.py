@@ -51,6 +51,7 @@ from .delegation import (
 from .escalation import EscalationRequiredError, InputTrust, SecondApproval, scrub_for_output
 from .fuzzer import FuzzEngine
 from .gateway import AuditKind, GatewayPolicy, PiiTokenizer, TrustDeniedError, TrustLevel
+from .idempotency import IdempotencyError
 from .identity import IdentityContext, IdentityError, IdentityVault, PermissionScope
 from .intake import IntakeFailure, IntakePolicy, normalize_input
 from .lifecycle import (
@@ -62,10 +63,18 @@ from .lifecycle import (
     ServerSpec,
     TeardownFailedError,
 )
+from .problem import make_problem
 from .report import FuzzReport
 from .scanner import Scanner
 from .transport import JsonDict, StdioTransport
-from .trust_scanner import DEFAULT_RULES, InboundScanner, ReasoningScorer, SemanticScorer
+from .trust_scanner import (
+    DEFAULT_RULES,
+    InboundScanBlockedError,
+    InboundScanEscalationError,
+    InboundScanner,
+    ReasoningScorer,
+    SemanticScorer,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -556,14 +565,45 @@ def _scrub_text(text: str) -> str:
     return scrubbed
 
 
+def _print_gateway_error(
+    message: str,
+    code: str,
+    status: int,
+    tool: str | None = None,
+) -> None:
+    """One gateway error line: legacy ``error`` plus its RFC 9457 problem.
+
+    The problem detail is the same scrubbed message only when the
+    message is this shell's own fixed text; callers passing a scrubbed
+    exception string get a generic detail so no exception text rides
+    the machine-readable member (rat #83).
+    """
+    line: JsonDict = {
+        "error": message,
+        "problem": make_problem(
+            code,
+            "Gateway request refused",
+            status,
+            "the gateway refused this request; see the error member",
+        ).to_dict(),
+    }
+    if tool is not None:
+        line["tool"] = tool
+    print(json.dumps(line))
+
+
 def _handle_gateway_begin(session: _GatewaySession, request: JsonDict) -> None:
     """Handle a {"task": "begin", ...} control line."""
     if session.task_id is not None:
-        print(json.dumps({"error": "a task is already live; end it before beginning another"}))
+        _print_gateway_error(
+            "a task is already live; end it before beginning another", "TASK_ALREADY_LIVE", 409
+        )
         return
     servers = request.get("servers")
     if not isinstance(servers, list) or any(not isinstance(name, str) for name in servers):
-        print(json.dumps({"error": "begin needs a 'servers' list of names"}))
+        _print_gateway_error(
+            "begin needs a 'servers' list of names", "INVALID_GATEWAY_REQUEST", 400
+        )
         return
     task_id = request.get("task_id")
     if task_id is None:
@@ -572,12 +612,12 @@ def _handle_gateway_begin(session: _GatewaySession, request: JsonDict) -> None:
         # with a user-supplied id.
         task_id = f"auto-task-{session.task_counter}"
     if not isinstance(task_id, str):
-        print(json.dumps({"error": "begin 'task_id' must be a string"}))
+        _print_gateway_error("begin 'task_id' must be a string", "INVALID_GATEWAY_REQUEST", 400)
         return
     try:
         handle = session.lifecycle.begin_task(task_id, servers, session.identity)
     except (IdentityError, LifecycleError, OSError, TimeoutError, RuntimeError) as e:
-        print(json.dumps({"error": _scrub_text(str(e))}))
+        _print_gateway_error(_scrub_text(str(e)), "GATEWAY_REQUEST_FAILED", 409)
         return
     session.task_id = task_id
     try:
@@ -595,13 +635,14 @@ def _handle_gateway_begin(session: _GatewaySession, request: JsonDict) -> None:
                 json.dumps(
                     {
                         "error": _scrub_text(str(e)),
+                        "problem": te.problem.to_dict(),
                         "teardown": scrub_for_output(te.report.to_dict(), PiiTokenizer()),
                     }
                 )
             )
             return
         session.task_id = None
-        print(json.dumps({"error": _scrub_text(str(e))}))
+        _print_gateway_error(_scrub_text(str(e)), "GATEWAY_REQUEST_FAILED", 409)
         return
     # The annotated list is server-controlled free text (rat #69,
     # round-5 fix-forward): names and descriptions are scrubbed at this
@@ -622,7 +663,7 @@ def _handle_gateway_begin(session: _GatewaySession, request: JsonDict) -> None:
 def _handle_gateway_end(session: _GatewaySession) -> None:
     """Handle a {"task": "end"} control line."""
     if session.task_id is None:
-        print(json.dumps({"error": "no live task to end"}))
+        _print_gateway_error("no live task to end", "NO_LIVE_TASK", 409)
         return
     task_id = session.task_id
     try:
@@ -634,6 +675,7 @@ def _handle_gateway_end(session: _GatewaySession) -> None:
                     "task": "end_failed",
                     "task_id": _scrub_text(task_id),
                     "error": _scrub_text(str(e)),
+                    "problem": e.problem.to_dict(),
                     "teardown": scrub_for_output(e.report.to_dict(), PiiTokenizer()),
                 }
             )
@@ -670,10 +712,12 @@ def _handle_gateway_line(session: _GatewaySession, line: str) -> None:
     try:
         request = json.loads(line)
     except json.JSONDecodeError as e:
-        print(json.dumps({"error": f"invalid JSON: {e}"}))
+        _print_gateway_error(f"invalid JSON: {e}", "INVALID_JSON", 400)
         return
     if not isinstance(request, dict):
-        print(json.dumps({"error": "gateway request must be a JSON object"}))
+        _print_gateway_error(
+            "gateway request must be a JSON object", "INVALID_GATEWAY_REQUEST", 400
+        )
         return
     task_cmd = request.get("task")
     if task_cmd is not None:
@@ -682,31 +726,37 @@ def _handle_gateway_line(session: _GatewaySession, line: str) -> None:
         elif task_cmd == "end":
             _handle_gateway_end(session)
         else:
-            print(json.dumps({"error": "unknown task command"}))
+            _print_gateway_error("unknown task command", "INVALID_GATEWAY_REQUEST", 400)
         return
     server = request.get("server")
     if server is None:
         server = session.default_server
     if server is None:
-        print(json.dumps({"error": "call needs a 'server' (no default server)"}))
+        _print_gateway_error(
+            "call needs a 'server' (no default server)", "INVALID_GATEWAY_REQUEST", 400
+        )
         return
     if not isinstance(server, str):
-        print(json.dumps({"error": "call 'server' must be a string"}))
+        _print_gateway_error("call 'server' must be a string", "INVALID_GATEWAY_REQUEST", 400)
         return
     task_id = session.task_id
     if task_id is None:
-        print(json.dumps({"error": 'no live task: send {"task": "begin", ...} first'}))
+        _print_gateway_error('no live task: send {"task": "begin", ...} first', "NO_LIVE_TASK", 409)
         return
     tool = request.get("tool")
     if not isinstance(tool, str):
-        print(json.dumps({"error": "gateway request needs a string 'tool'"}))
+        _print_gateway_error(
+            "gateway request needs a string 'tool'", "INVALID_GATEWAY_REQUEST", 400
+        )
         return
     if not tool.strip():
         # A blank tool name is malformed input, not a call: the gateway
         # would raise ValueError from the tool-call record, which no
         # handler below catches — an error line here keeps the session
         # alive (round-1 fix-forward).
-        print(json.dumps({"error": "gateway request needs a non-empty 'tool'"}))
+        _print_gateway_error(
+            "gateway request needs a non-empty 'tool'", "INVALID_GATEWAY_REQUEST", 400
+        )
         return
     # The tool name is caller-supplied text echoed on every stdout line
     # below (rat #69, round-4 fix-forward): tokenize it once, before any
@@ -719,35 +769,40 @@ def _handle_gateway_line(session: _GatewaySession, line: str) -> None:
     log_tool, _ = _log_tokenizer.tokenize_text(tool)
     arguments = request.get("arguments", {})
     if not isinstance(arguments, dict):
-        print(
-            json.dumps({"error": "gateway request 'arguments' must be an object", "tool": log_tool})
+        _print_gateway_error(
+            "gateway request 'arguments' must be an object",
+            "INVALID_GATEWAY_REQUEST",
+            400,
+            tool=log_tool,
         )
         return
     caller_raw = request.get("caller_trust", "low")
     if not isinstance(caller_raw, str):
-        print(
-            json.dumps(
-                {"error": "gateway request 'caller_trust' must be a string", "tool": log_tool}
-            )
+        _print_gateway_error(
+            "gateway request 'caller_trust' must be a string",
+            "INVALID_GATEWAY_REQUEST",
+            400,
+            tool=log_tool,
         )
         return
     try:
         caller_trust = TrustLevel.parse(caller_raw)
     except ValueError as e:
-        print(json.dumps({"error": str(e), "tool": log_tool}))
+        _print_gateway_error(str(e), "INVALID_GATEWAY_REQUEST", 400, tool=log_tool)
         return
     input_raw = request.get("input_trust", "untrusted")
     if not isinstance(input_raw, str):
-        print(
-            json.dumps(
-                {"error": "gateway request 'input_trust' must be a string", "tool": log_tool}
-            )
+        _print_gateway_error(
+            "gateway request 'input_trust' must be a string",
+            "INVALID_GATEWAY_REQUEST",
+            400,
+            tool=log_tool,
         )
         return
     try:
         input_trust = InputTrust.parse(input_raw)
     except ValueError as e:
-        print(json.dumps({"error": str(e), "tool": log_tool}))
+        _print_gateway_error(str(e), "INVALID_GATEWAY_REQUEST", 400, tool=log_tool)
         return
     # "approval" must be an object (a string approval is a malformed
     # request, not a denial). A metadata object (rat #76) carries
@@ -761,28 +816,27 @@ def _handle_gateway_line(session: _GatewaySession, line: str) -> None:
     approval_raw = request.get("approval")
     if approval_raw is not None:
         if not isinstance(approval_raw, dict):
-            print(
-                json.dumps(
-                    {"error": "gateway request 'approval' must be an object", "tool": log_tool}
-                )
+            _print_gateway_error(
+                "gateway request 'approval' must be an object",
+                "INVALID_GATEWAY_REQUEST",
+                400,
+                tool=log_tool,
             )
             return
         approver = approval_raw.get("approver")
         reason = approval_raw.get("reason")
         if not isinstance(approver, str) or not isinstance(reason, str):
-            print(
-                json.dumps(
-                    {
-                        "error": "gateway 'approval' needs string 'approver' and 'reason'",
-                        "tool": log_tool,
-                    }
-                )
+            _print_gateway_error(
+                "gateway 'approval' needs string 'approver' and 'reason'",
+                "INVALID_GATEWAY_REQUEST",
+                400,
+                tool=log_tool,
             )
             return
         try:
             approval = SecondApproval(approver=approver, reason=reason)
         except ValueError as e:
-            print(json.dumps({"error": str(e), "tool": log_tool}))
+            _print_gateway_error(str(e), "INVALID_GATEWAY_REQUEST", 400, tool=log_tool)
             return
     metadata_raw = request.get("metadata")
     # The stdin JSON is untyped, so the value reaches the gateway as
@@ -792,6 +846,10 @@ def _handle_gateway_line(session: _GatewaySession, line: str) -> None:
     # fallback from the gateway (with its INTAKE event), never an error
     # line from here.
     metadata: Mapping[str, object] | None = cast("Mapping[str, object] | None", metadata_raw)
+    # Idempotency key (rat #83): shape verdict belongs to the gateway
+    # gate, like metadata -- a non-string key reaches call_tool and is
+    # refused there with its problem, never a second verdict here.
+    idempotency_key = cast("str | None", request.get("idempotency_key"))
     try:
         gw_before = len(session.lifecycle.gateway_audit_log(task_id, server))
     except ServerNotEnabledError as e:
@@ -809,6 +867,7 @@ def _handle_gateway_line(session: _GatewaySession, line: str) -> None:
                     "tool": log_tool,
                     "denied": True,
                     "reason": _log_tokenizer.tokenize_text(str(e))[0],
+                    "problem": e.problem.to_dict(),
                     "lifecycle_audit": scrub_for_output(
                         session.lifecycle.audit_log.to_json()[lc_before:], PiiTokenizer()
                     ),
@@ -823,6 +882,7 @@ def _handle_gateway_line(session: _GatewaySession, line: str) -> None:
                     "tool": log_tool,
                     "denied": True,
                     "reason": _log_tokenizer.tokenize_text(str(e))[0],
+                    "problem": e.problem.to_dict(),
                     "lifecycle_audit": scrub_for_output(
                         session.lifecycle.audit_log.to_json()[lc_before:], PiiTokenizer()
                     ),
@@ -832,7 +892,15 @@ def _handle_gateway_line(session: _GatewaySession, line: str) -> None:
         return
     try:
         result = session.lifecycle.call_tool(
-            task_id, server, tool, arguments, caller_trust, input_trust, approval, metadata
+            task_id,
+            server,
+            tool,
+            arguments,
+            caller_trust,
+            input_trust,
+            approval,
+            metadata,
+            idempotency_key,
         )
     except (
         TrustDeniedError,
@@ -840,6 +908,9 @@ def _handle_gateway_line(session: _GatewaySession, line: str) -> None:
         IdentityError,
         ConcealmentBlockedError,
         SideTaskDeniedError,
+        IdempotencyError,
+        InboundScanBlockedError,
+        InboundScanEscalationError,
     ) as e:
         # Identity denials (rat #70) print the same denied line as trust
         # denials, with the audit delta carrying the identity_denied /
@@ -855,6 +926,7 @@ def _handle_gateway_line(session: _GatewaySession, line: str) -> None:
                     "tool": log_tool,
                     "denied": True,
                     "reason": _log_tokenizer.tokenize_text(str(e))[0],
+                    "problem": e.problem.to_dict(),
                     "audit": session.lifecycle.gateway_audit_log(task_id, server).to_json()[
                         gw_before:
                     ],
@@ -869,6 +941,7 @@ def _handle_gateway_line(session: _GatewaySession, line: str) -> None:
                     "tool": log_tool,
                     "denied": True,
                     "reason": _log_tokenizer.tokenize_text(str(e))[0],
+                    "problem": e.problem.to_dict(),
                     "lifecycle_audit": scrub_for_output(
                         session.lifecycle.audit_log.to_json()[lc_before:], PiiTokenizer()
                     ),
@@ -882,7 +955,12 @@ def _handle_gateway_line(session: _GatewaySession, line: str) -> None:
         # line for that request, never a dead session: the operator's
         # next lines still run and EOF still tears the task down with
         # verified teardown.
-        print(json.dumps({"tool": log_tool, "error": _log_tokenizer.tokenize_text(str(e))[0]}))
+        _print_gateway_error(
+            _log_tokenizer.tokenize_text(str(e))[0],
+            "TRANSPORT_ERROR",
+            502,
+            tool=log_tool,
+        )
         return
     audit_delta = session.lifecycle.gateway_audit_log(task_id, server).to_json()[gw_before:]
     audit_events = session.lifecycle.gateway_audit_log(task_id, server).events()[gw_before:]
@@ -907,21 +985,26 @@ def _handle_gateway_line(session: _GatewaySession, line: str) -> None:
                     "tool": log_tool,
                     "fallback": True,
                     "error_code": intake_fail.intake_error_code,
+                    "problem": result.get("problem"),
                     "result": result,
                     "audit": audit_delta,
                 }
             )
         )
         return
-    print(
-        json.dumps(
-            {
-                "tool": log_tool,
-                "result": result,
-                "audit": audit_delta,
-            }
-        )
-    )
+    success: JsonDict = {
+        "tool": log_tool,
+        "result": result,
+        "audit": audit_delta,
+    }
+    if any(
+        event.kind is AuditKind.IDEMPOTENCY and event.idempotency_outcome == "replayed"
+        for event in audit_events
+    ):
+        # A replay is not a fresh execution: mark it at the top level
+        # so a consumer need not parse the audit delta (rat #83).
+        success["replayed"] = True
+    print(json.dumps(success))
 
 
 def _load_identity_context(path: str) -> IdentityContext:
@@ -1121,6 +1204,12 @@ def _run_gateway(args: argparse.Namespace) -> None:
         }
         if startup_error is not None:
             closing["error"] = startup_error
+            closing["problem"] = make_problem(
+                "GATEWAY_STARTUP_FAILED",
+                "Gateway startup failed",
+                500,
+                "the gateway session failed to start; see the error member",
+            ).to_dict()
         if gateway_audit is not None:
             closing["audit"] = gateway_audit
         if server_audits is not None:

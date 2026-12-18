@@ -2660,15 +2660,17 @@ DEFAULTS: list[Default] = [
         location="src/mcp_guard/cli.py",
     ),
     Default(
-        id="cli:_handle_gateway_line:except:(TrustDeniedError, EscalationRequiredError, IdentityError, ConcealmentBlockedError, SideTaskDeniedError)",
+        id="cli:_handle_gateway_line:except:(TrustDeniedError, EscalationRequiredError, IdentityError, ConcealmentBlockedError, SideTaskDeniedError, IdempotencyError, InboundScanBlockedError, InboundScanEscalationError)",
         kind="except-path",
-        value="(TrustDeniedError, EscalationRequiredError, IdentityError, ConcealmentBlockedError, SideTaskDeniedError)",
+        value="(TrustDeniedError, EscalationRequiredError, IdentityError, ConcealmentBlockedError, SideTaskDeniedError, IdempotencyError, InboundScanBlockedError, InboundScanEscalationError)",
         rationale=(
             "An identity-denied call prints the same denied line (with "
             "the audit delta carrying the identity event) as a trust "
-            "denial, and a concealment-denied call prints the same line "
-            "with the concealment_scan event: a refused call is a "
-            "per-request denial, never a dead session."
+            "denial, a concealment-denied call prints the same line "
+            "with the concealment_scan event, and an idempotency or "
+            "inbound-scan refusal (rat #83) prints the same line with "
+            "its RFC 9457 problem: a refused call is a per-request "
+            "denial, never a dead session."
         ),
         location="src/mcp_guard/cli.py",
     ),
@@ -3726,6 +3728,138 @@ DEFAULTS: list[Default] = [
             "into an implicit sanitization."
         ),
         location="src/mcp_guard/trust_chain.py",
+    ),
+    # --- idempotency.py + problem details (rat #83) ----------------------
+    Default(
+        id="cli:_handle_gateway_line:idempotency_key",
+        kind="dict-fallback",
+        value="None",
+        rationale=(
+            "A request without 'idempotency_key' carries no key: a "
+            "non-mutating call proceeds, a mutating call is rejected "
+            "by the gateway gate. Absence is never repaired by minting "
+            "a key in the shell -- the key is the caller's identity "
+            "for the call."
+        ),
+        location="src/mcp_guard/cli.py",
+    ),
+    Default(
+        id="cli:_handle_gateway_line:problem",
+        kind="dict-fallback",
+        value="None",
+        rationale=(
+            "The fallback line reads the RFC 9457 problem member out "
+            "of the structured fallback result; a result without one "
+            "prints problem null rather than inventing an error shape "
+            "in the shell."
+        ),
+        location="src/mcp_guard/cli.py",
+    ),
+    Default(
+        id="gateway:Gateway.call_tool:except:Exception",
+        kind="except-path",
+        value="Exception",
+        rationale=(
+            "A transport failure after reservation marks the "
+            "idempotency record in-doubt and re-raises: the server "
+            "may have executed, so a same-key retry must never become "
+            "a second execution. BaseException is deliberately not "
+            "caught: a process signal propagates."
+        ),
+        location="src/mcp_guard/gateway.py",
+    ),
+    Default(
+        id="gateway:Gateway.call_tool:except:IdempotencyError",
+        kind="except-path",
+        value="IdempotencyError",
+        rationale=(
+            "An idempotency refusal (invalid key, payload mismatch, "
+            "in-flight, in-doubt, store full) records its IDEMPOTENCY "
+            "audit event and re-raises with its RFC 9457 problem: the "
+            "call was never sent, and the refusal is never swallowed "
+            "into a result."
+        ),
+        location="src/mcp_guard/gateway.py",
+    ),
+    Default(
+        id="gateway:GatewayPolicy.from_mapping:idempotency",
+        kind="dict-fallback",
+        value="{}",
+        rationale=(
+            "A policy file may omit 'idempotency': the shipped bounds "
+            "apply (bounded session store, never evicting). Omission "
+            "never disables the key requirement on mutating tools."
+        ),
+        location="src/mcp_guard/gateway.py",
+    ),
+    Default(
+        id="idempotency:IdempotencyPolicy.from_mapping:max_entries",
+        kind="dict-fallback",
+        value="_DEFAULT_MAX_ENTRIES",
+        rationale=(
+            "An idempotency policy without 'max_entries' takes the "
+            "shipped store bound; at the bound new keyed calls fail "
+            "closed instead of evicting a record and reopening the "
+            "double-execution window."
+        ),
+        location="src/mcp_guard/idempotency.py",
+    ),
+    Default(
+        id="idempotency:IdempotencyPolicy.from_mapping:max_key_chars",
+        kind="dict-fallback",
+        value="_DEFAULT_MAX_KEY_CHARS",
+        rationale=(
+            "An idempotency policy without 'max_key_chars' takes the "
+            "shipped key length bound; over-long keys are rejected at "
+            "the boundary, never truncated into a different key."
+        ),
+        location="src/mcp_guard/idempotency.py",
+    ),
+    Default(
+        id="idempotency:IdempotencyPolicy.from_mapping:max_cached_result_chars",
+        kind="dict-fallback",
+        value="_DEFAULT_MAX_CACHED_RESULT_CHARS",
+        rationale=(
+            "An idempotency policy without 'max_cached_result_chars' "
+            "takes the shipped retention bound; a larger result is "
+            "recorded executed-without-body so a replay refuses "
+            "instead of re-executing."
+        ),
+        location="src/mcp_guard/idempotency.py",
+    ),
+    Default(
+        id="idempotency:IdempotencyStore._retain:except:(TypeError, ValueError)",
+        kind="except-path",
+        value="(TypeError, ValueError)",
+        rationale=(
+            "A result that cannot round-trip through JSON cannot be "
+            "replayed faithfully; it settles as "
+            "executed-without-body rather than replaying a mangled "
+            "copy or re-executing on duplicate delivery."
+        ),
+        location="src/mcp_guard/idempotency.py",
+    ),
+    Default(
+        id="idempotency:IdempotencyStore.reserve:~scope",
+        kind="dict-fallback",
+        value="None",
+        rationale=(
+            "A (identity, key) scope with no record is a first "
+            "delivery: reserve it before execution. Absence is the "
+            "only path that reaches the transport under a key."
+        ),
+        location="src/mcp_guard/idempotency.py",
+    ),
+    Default(
+        id="idempotency:IdempotencyStore.release:~reservation.scope",
+        kind="dict-fallback",
+        value="None",
+        rationale=(
+            "Releasing a scope with no record is a no-op: only an "
+            "in-flight record that provably never sent is dropped, "
+            "every other state is left untouched."
+        ),
+        location="src/mcp_guard/idempotency.py",
     ),
 ]
 

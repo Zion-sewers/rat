@@ -106,6 +106,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import Enum
 
+from .problem import make_problem
 from .transport import JsonDict
 
 # Budgets are this unit's calibration (adaptation), not paper numbers and
@@ -300,14 +301,26 @@ def structured_fallback(failure: IntakeFailure) -> JsonDict:
     Stable error code + policy tag under the namespaced
     ``mcp_guard_intake`` key: loggable, routable, auditable — and the
     transport is never called, so no generation path can see the
-    malformed input.
+    malformed input. The same refusal also rides as an RFC 9457
+    problem object (rat #83) under ``problem``: the legacy members
+    stay for existing consumers, the problem is the machine-readable
+    form. Its detail is generic per code -- ``failure.detail`` can
+    embed a caller-supplied key path, so it never reaches the wire.
     """
+    problem = make_problem(
+        failure.error_code.value,
+        "Intake schema check failed",
+        400,
+        "the request failed the intake schema gate; the call was not sent",
+        extensions=(("policy_tag", failure.policy_tag),),
+    )
     return {
         "mcp_guard_intake": {
             "status": "fallback",
             "error_code": failure.error_code.value,
             "policy_tag": failure.policy_tag,
-        }
+        },
+        "problem": problem.to_dict(),
     }
 
 

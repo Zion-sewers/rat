@@ -81,6 +81,7 @@ from .gateway import (
     TrustLevel,
 )
 from .identity import IdentityContext, ScopeDeniedError, ScopeExpiredError
+from .problem import ProblemDetails, ProblemError, make_problem
 from .transport import JsonDict, StdioTransport
 
 __all__ = [
@@ -111,8 +112,25 @@ _TEARDOWN_VERIFY_TIMEOUT_S = 2.0
 _TEARDOWN_VERIFY_POLL_S = 0.05
 
 
-class LifecycleError(Exception):
-    """Base class for lifecycle failures (fail-closed, never silent)."""
+class LifecycleError(ProblemError):
+    """Base class for lifecycle failures (fail-closed, never silent).
+
+    Carries an RFC 9457 problem (rat #83); detail text never carries
+    task or server names (caller-supplied free text).
+    """
+
+    def __init__(self, message: str, problem: ProblemDetails | None = None) -> None:
+        super().__init__(
+            message,
+            problem
+            if problem is not None
+            else make_problem(
+                "LIFECYCLE_DENIED",
+                "Lifecycle check failed",
+                409,
+                "the lifecycle refused this operation; nothing was sent",
+            ),
+        )
 
 
 class UnknownServerError(LifecycleError):
@@ -120,7 +138,15 @@ class UnknownServerError(LifecycleError):
 
     def __init__(self, server_name: str) -> None:
         self.server_name = server_name
-        super().__init__(f"unknown server {server_name!r}: not in the registry")
+        super().__init__(
+            f"unknown server {server_name!r}: not in the registry",
+            make_problem(
+                "UNKNOWN_SERVER",
+                "Unknown server",
+                400,
+                "the named server is not in the registry; nothing was sent",
+            ),
+        )
 
 
 class ServerNotEnabledError(LifecycleError):
@@ -129,7 +155,15 @@ class ServerNotEnabledError(LifecycleError):
     def __init__(self, task_id: str, server_name: str) -> None:
         self.task_id = task_id
         self.server_name = server_name
-        super().__init__(f"server {server_name!r} is not enabled for task {task_id!r}")
+        super().__init__(
+            f"server {server_name!r} is not enabled for task {task_id!r}",
+            make_problem(
+                "SERVER_NOT_ENABLED",
+                "Server not enabled for task",
+                403,
+                "the server is not enabled for this task; the call was not sent",
+            ),
+        )
 
 
 class TaskError(LifecycleError):
@@ -143,7 +177,14 @@ class TeardownFailedError(LifecycleError):
         self.report = report
         super().__init__(
             f"teardown failed for task {report.task_id!r}: "
-            f"{len(report.failed)} server(s) still alive: " + ", ".join(sorted(report.failed))
+            f"{len(report.failed)} server(s) still alive: " + ", ".join(sorted(report.failed)),
+            make_problem(
+                "TEARDOWN_FAILED",
+                "Teardown failed",
+                500,
+                "one or more servers survived teardown; see the teardown report",
+                extensions=(("failed_count", len(report.failed)),),
+            ),
         )
 
 
@@ -630,6 +671,7 @@ class Lifecycle:
         input_trust: InputTrust = InputTrust.UNTRUSTED,
         approval: SecondApproval | None = None,
         metadata: Mapping[str, object] | None = None,
+        idempotency_key: str | None = None,
     ) -> JsonDict:
         """One gated call through the task's server (default-deny enforced).
 
@@ -644,7 +686,13 @@ class Lifecycle:
         """
         bound = self._bound(task_id, server_name)
         return bound.gateway.call_tool(
-            tool_name, arguments, caller_trust, input_trust, approval, metadata
+            tool_name,
+            arguments,
+            caller_trust,
+            input_trust,
+            approval,
+            metadata,
+            idempotency_key,
         )
 
     def list_tools(self, task_id: str, server_name: str) -> list[JsonDict]:

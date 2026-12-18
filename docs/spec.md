@@ -1099,6 +1099,98 @@ the fallback marker line (not a bare result line) while a non-object
 `metadata` line routes to the same fallback. 21 new
 defaults-registry entries.
 
+## Idempotency Keys + RFC 9457 Errors (rat #83)
+
+Source: Perplexity corpus, `API Design and Contracts SOTA _ July
+2026.md` section 3f -- ADAPTATION. Established: idempotency keys with
+payload-hash validation on mutating requests, and RFC 9457 problem
+details as the machine-readable error shape. Adaptation: the gateway
+is the enforcement point, the mutating set is the operator-declared
+`mutating_tools` (rat #69), the key store is session-scoped gateway
+memory, and `status` carries HTTP semantics as a classification
+(there is no HTTP transport in this library).
+
+### Idempotency keys
+
+- A mutating call without `idempotency_key` is rejected before any
+  send (`IDEMPOTENCY_KEY_REQUIRED`, 400). A supplied key on a
+  non-mutating call is honored the same way (opt-in dedupe); only
+  mutating calls are required to carry one.
+- Gate order is the security property: intake, identity, trust,
+  side-task, and rule of two all run before the idempotency gate, so
+  a replay passes the same gates the original passed and a cached
+  result is never an auth bypass. A LOW caller on a mutating tool
+  gets the trust denial, not key information.
+- Keys are validated, never normalized: non-string, empty,
+  whitespace/control-bearing, over-long (policy `max_key_chars`,
+  default 255), or lone-surrogate keys reject as
+  `IDEMPOTENCY_KEY_INVALID` (400) and are never echoed. The audit log
+  carries a truncated SHA-256 key fingerprint, never the key.
+- Scope is (bound identity, key). The payload hash covers the tool
+  name and the intake-normalized arguments as presented (PII tokens
+  included, before detokenization); the same key with a different
+  payload -- including a different tool -- is
+  `IDEMPOTENCY_PAYLOAD_MISMATCH` (422), never a cross-tool replay.
+- Reservation precedes execution (at-most-once): the key is claimed
+  under a lock before the transport call. A concurrent duplicate is
+  `IDEMPOTENCY_IN_FLIGHT` (409). A transport failure leaves the
+  record in-doubt (`IDEMPOTENCY_IN_DOUBT`, 409 on retry): the server
+  may have executed, so the same key never re-sends; reconcile out
+  of band and mint a new key for a new attempt. A post-execution
+  refusal (enforce-mode inbound scan block / concealment) is recorded
+  and a replay re-raises the recorded problem without re-executing.
+  A HITL escalation is not a refusal: the executed result is held,
+  an unapproved replay re-raises the escalation, and an approved
+  same-key replay returns the recorded result, so the approval
+  retry never re-executes under a fresh key. Every post-reservation
+  exit settles exactly once: a pre-send failure releases the key
+  (provably never sent), and a post-execution scanner/tokenizer
+  failure settles in-doubt.
+- A replay returns a fresh parse of the recorded tokenized result;
+  mutating the returned object cannot corrupt the record. The CLI
+  marks a replay line with top-level `"replayed": true`.
+- The store is bounded (`idempotency.max_entries`, default 1024) and
+  never evicts: at the bound, new keyed calls reject as
+  `IDEMPOTENCY_STORE_FULL` (409). A result over
+  `max_cached_result_chars` (default 65536) records
+  executed-without-body; a replay is
+  `IDEMPOTENCY_RESULT_NOT_RETAINED` (409), never a re-execution.
+- Every keyed outcome records an `idempotency` audit event (outcome
+  + key fingerprint, never content): executed, replayed, rejected,
+  conflict, in_flight, in_doubt, refused_after_execution.
+- Boundary, stated plainly: the guarantee is at-most-once per
+  gateway instance, for operator-declared mutating tools (plus any
+  call the caller keys). The store lives in gateway memory, like
+  the PII token map: a restart, a new task, or a second server
+  starts with an empty store, and durable cross-process
+  idempotency is a deployment store this stdlib library does not
+  ship. An unbound-identity gateway scopes keys under one shared
+  namespace, sound only under a single-principal assumption. A
+  tool the policy omits from `mutating_tools` is not
+  known-mutating and needs no key -- the same
+  declared-classification boundary as the rule of two. Upgrade
+  note: a policy that already declares `mutating_tools` must send
+  keys, or mutating calls fail closed.
+
+### RFC 9457 problem details
+
+Every gateway error response carries a problem object
+(`type` / `title` / `status` / `detail` / `code` extension, `type` a
+URN under `urn:mcp-guard:problem:`): the intake structured fallback
+(`problem` member beside the legacy `mcp_guard_intake` members),
+every CLI gateway error/denied/fallback line (legacy `error` /
+`reason` members stay for existing consumers), and every
+gateway-path exception via its `problem` attribute (trust, rule of
+two, identity, concealment, side-task, inbound scan, lifecycle,
+idempotency). Detail text carries codes and field names only, never
+arguments, keys, or caller content. `parse_problem` in
+`src/mcp_guard/problem.py` is the fail-closed boundary parser;
+`tests/test_idempotency.py` lints the CLI gateway handlers so a
+string-only error dict (an `error` member with no `problem` sibling)
+fails the suite. Policy-file errors and other operator-facing
+configuration failures are not error responses and stay typed
+exceptions with messages.
+
 ## Least-Privilege Lifecycle (rat #68)
 
 `src/mcp_guard/lifecycle.py` owns MCP servers per task: off by default,
