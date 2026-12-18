@@ -216,8 +216,9 @@ def build_parser() -> argparse.ArgumentParser:
             "mediation layer reads each secret from its own environment "
             "(credential_env names the variable) and injects it at the "
             "transport boundary, so the agent requests operations and "
-            "receives results only. A missing variable exits 1: the "
-            "session never starts unmediated by accident."
+            "receives results only. Each operation names its server. "
+            "A missing variable exits 1 rather than starting unmediated; "
+            "without this flag the closing line reports mediation_enabled false."
         ),
     )
     gateway_parser.add_argument("server_command", nargs=argparse.REMAINDER)
@@ -1024,6 +1025,11 @@ def _run_gateway(args: argparse.Namespace) -> None:
             sys.exit(1)
         try:
             mediation = MediationConfig.from_mapping(mediation_data, os.environ)
+            # Scrub the consumed variables from this process environment
+            # so spawned server subprocesses do not inherit mediated
+            # secrets they were never bound to receive.
+            for env_name in mediation.credential_env_names:
+                os.environ.pop(env_name, None)
         except (TypeError, ValueError) as e:
             logger.error("Invalid mediation file: %s", e)
             sys.exit(1)
@@ -1159,9 +1165,12 @@ def _run_gateway(args: argparse.Namespace) -> None:
             closing["audit"] = gateway_audit
         if server_audits is not None:
             closing["server_audits"] = server_audits
+        # Mediation posture is always explicit in the closing line
+        # (rat #82): an unmediated session must not look mediated.
+        closing["mediation_enabled"] = mediation is not None
         if mediation is not None:
-            # Mediation audit (rat #82): tool, credential name, access,
-            # outcome only, never values; safe to print as-is.
+            # Mediation audit: tool, credential name, access, outcome
+            # only, never values; safe to print as-is.
             closing["mediation_audit"] = mediation.audit.to_json()
         print(json.dumps(closing))
         if teardown_failed or startup_error is not None:

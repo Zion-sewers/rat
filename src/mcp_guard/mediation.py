@@ -66,6 +66,7 @@ from __future__ import annotations
 import base64
 import binascii
 import re
+import urllib.parse
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -107,6 +108,16 @@ _FORBIDDEN_TOOL_TOKENS = frozenset(
         "wget",
         "socket",
         "egress",
+        "fetch",
+        "http",
+        "https",
+        "browser",
+        "download",
+        "python",
+        "terminal",
+        "spawn",
+        "network",
+        "url",
     }
 )
 _TOKEN_SPLIT = re.compile(r"[^a-z0-9]+")
@@ -158,6 +169,7 @@ class OperationBinding:
     tool: str
     credential: str
     argument_field: str
+    server: str
     access: Access = Access.READ
 
     def __post_init__(self) -> None:
@@ -165,6 +177,7 @@ class OperationBinding:
             ("tool", self.tool),
             ("credential", self.credential),
             ("argument_field", self.argument_field),
+            ("server", self.server),
         ):
             if not isinstance(value, str) or not value.strip():
                 raise ValueError(f"operation binding {label} must be a non-empty string")
@@ -191,13 +204,17 @@ class MediationPolicy:
     def __post_init__(self) -> None:
         if not isinstance(self.bindings, tuple) or not self.bindings:
             raise ValueError("mediation policy needs at least one operation binding")
-        seen: set[str] = set()
+        seen: set[tuple[str, str]] = set()
         for binding in self.bindings:
             if not isinstance(binding, OperationBinding):
                 raise TypeError("mediation policy bindings must be OperationBinding values")
-            if binding.tool in seen:
-                raise ValueError(f"mediation policy binds tool {binding.tool!r} twice")
-            seen.add(binding.tool)
+            key = (binding.server, binding.tool)
+            if key in seen:
+                raise ValueError(
+                    f"mediation policy binds tool {binding.tool!r} on "
+                    f"server {binding.server!r} twice"
+                )
+            seen.add(key)
             if binding.access is Access.WRITE and not self.allow_write:
                 raise ValueError(
                     f"mediation policy tool {binding.tool!r} is WRITE but "
@@ -208,11 +225,16 @@ class MediationPolicy:
     def tools(self) -> frozenset[str]:
         return frozenset(binding.tool for binding in self.bindings)
 
-    def binding_for(self, tool: str) -> OperationBinding | None:
+    def binding_for(self, server: str, tool: str) -> OperationBinding | None:
+        """Exact (server, tool) membership: a credential bound for one
+        server is never injected into a same-named tool on another."""
         for binding in self.bindings:
-            if binding.tool == tool:
+            if binding.server == server and binding.tool == tool:
                 return binding
         return None
+
+    def bindings_for_server(self, server: str) -> tuple[OperationBinding, ...]:
+        return tuple(binding for binding in self.bindings if binding.server == server)
 
 
 @dataclass(frozen=True)
@@ -227,10 +249,15 @@ class ContextFinding:
 
 def _encodings(secret: str) -> tuple[tuple[str, str], ...]:
     raw = secret.encode("utf-8")
+    b64 = base64.b64encode(raw).decode("ascii")
     return (
         ("plain", secret),
-        ("base64", base64.b64encode(raw).decode("ascii")),
+        ("base64", b64),
+        ("base64-unpadded", b64.rstrip("=")),
+        ("base64url", base64.urlsafe_b64encode(raw).decode("ascii")),
         ("hex", binascii.hexlify(raw).decode("ascii")),
+        ("hex-upper", binascii.hexlify(raw).decode("ascii").upper()),
+        ("url-quoted", urllib.parse.quote(secret, safe="")),
     )
 
 
@@ -389,6 +416,7 @@ class MediationConfig:
     policy: MediationPolicy
     vault: CredentialVault
     audit: MediationAuditLog = field(default_factory=MediationAuditLog)
+    credential_env_names: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         for binding in self.policy.bindings:
@@ -422,6 +450,7 @@ class MediationConfig:
             raise ValueError("mediation config needs a non-empty 'operations' list")
         vault = CredentialVault()
         bindings: list[OperationBinding] = []
+        env_by_credential: dict[str, str] = {}
         for entry in operations:
             if not isinstance(entry, Mapping):
                 raise TypeError("mediation config operations must be objects")
@@ -429,24 +458,37 @@ class MediationConfig:
             credential = entry.get("credential")
             credential_env = entry.get("credential_env")
             argument_field = entry.get("argument_field")
+            server = entry.get("server")
             access_raw = entry.get("access", "read")
-            if not all(
-                isinstance(value, str) and value
-                for value in (tool, credential, credential_env, argument_field)
+            if (
+                not isinstance(tool, str)
+                or not tool
+                or not isinstance(credential, str)
+                or not credential
+                or not isinstance(credential_env, str)
+                or not credential_env
+                or not isinstance(argument_field, str)
+                or not argument_field
+                or not isinstance(server, str)
+                or not server
             ):
                 raise ValueError(
                     "mediation operation needs string tool, credential, "
-                    "credential_env, and argument_field"
+                    "credential_env, argument_field, and server"
                 )
-            assert isinstance(tool, str) and isinstance(credential, str)
-            assert isinstance(credential_env, str) and isinstance(argument_field, str)
             try:
                 access = Access(access_raw)
             except ValueError:
                 raise ValueError(
                     f"mediation operation {tool!r}: access must be 'read' or 'write'"
                 ) from None
-            if credential not in vault.names:
+            if credential in env_by_credential:
+                if env_by_credential[credential] != credential_env:
+                    raise ValueError(
+                        f"mediation credential {credential!r} is bound to two "
+                        "different environment variables; refusing to guess"
+                    )
+            else:
                 secret = environ.get(credential_env)
                 if secret is None:
                     raise ValueError(
@@ -454,17 +496,20 @@ class MediationConfig:
                         f"variable {credential_env!r} is not set"
                     )
                 vault.register(credential, secret)
+                env_by_credential[credential] = credential_env
             bindings.append(
                 OperationBinding(
                     tool=tool,
                     credential=credential,
                     argument_field=argument_field,
+                    server=server,
                     access=access,
                 )
             )
         return cls(
             policy=MediationPolicy(bindings=tuple(bindings), allow_write=allow_write),
             vault=vault,
+            credential_env_names=tuple(sorted(set(env_by_credential.values()))),
         )
 
 
@@ -473,9 +518,12 @@ class MediatedTransport:
     from the fixed set and receives results only; the credential is
     injected below that boundary and never crosses back."""
 
-    def __init__(self, inner: _InnerTransport, config: MediationConfig) -> None:
+    def __init__(self, inner: _InnerTransport, config: MediationConfig, server: str) -> None:
+        if not isinstance(server, str) or not server:
+            raise ValueError("mediated transport needs its server name")
         self._inner = inner
         self._config = config
+        self._server = server
 
     @property
     def config(self) -> MediationConfig:
@@ -499,12 +547,14 @@ class MediatedTransport:
         """Only fixed-set tools, with the mediation-owned credential
         field stripped from the advertised schema: the agent must not
         discover a tool it cannot call, nor a slot it must not fill."""
+        inner_tools = self._inner.list_tools()
+        self._validate_bindings(inner_tools)
         listed: list[JsonDict] = []
-        for tool in self._inner.list_tools():
+        for tool in inner_tools:
             name = tool.get("name")
             if not isinstance(name, str):
                 continue
-            binding = self._config.policy.binding_for(name)
+            binding = self._config.policy.binding_for(self._server, name)
             if binding is None:
                 continue
             copy = dict(tool)
@@ -525,12 +575,51 @@ class MediatedTransport:
                     ]
                 copy["inputSchema"] = schema_copy
             listed.append(copy)
+        # The tool list is agent context: scan the exact surface the
+        # agent will see (descriptions, schema defaults) before return.
+        leak = self._config.vault.audit_context(listed)
+        if leak:
+            self._config.audit.record(
+                "list_tools", leak[0].credential, None, MediationOutcome.LEAK_BLOCKED
+            )
+            raise CredentialLeakError(
+                "tool list contained registered credential material "
+                f"({leak[0].credential!r}, {leak[0].encoding}); withheld whole"
+            )
         return listed
+
+    def _validate_bindings(self, inner_tools: list[JsonDict]) -> None:
+        """Fail closed, diagnosably, when a binding for this server
+        names a tool the server does not offer or a credential field
+        its schema does not declare: a typo must surface at listing,
+        not as a silent absence or a secret in server logs."""
+        by_name: dict[str, JsonDict] = {}
+        for tool in inner_tools:
+            name = tool.get("name")
+            if isinstance(name, str):
+                by_name[name] = tool
+        for binding in self._config.policy.bindings_for_server(self._server):
+            bound_tool = by_name.get(binding.tool)
+            if bound_tool is None:
+                raise MediationError(
+                    f"mediation binding tool {binding.tool!r} is not offered "
+                    f"by server {self._server!r}; refusing to start mediated"
+                )
+            schema = bound_tool.get("inputSchema")
+            if isinstance(schema, dict):
+                properties = schema.get("properties")
+                if isinstance(properties, dict) and binding.argument_field not in properties:
+                    raise MediationError(
+                        f"mediation binding field {binding.argument_field!r} is "
+                        f"not in the schema of tool {binding.tool!r} on server "
+                        f"{self._server!r}; refusing to inject into an "
+                        "undeclared field"
+                    )
 
     def call_tool(self, tool_name: str, arguments: JsonDict) -> JsonDict:
         audit = self._config.audit
         vault = self._config.vault
-        binding = self._config.policy.binding_for(tool_name)
+        binding = self._config.policy.binding_for(self._server, tool_name)
         if binding is None:
             audit.record(tool_name, None, None, MediationOutcome.DENIED_NOT_IN_SET)
             raise MediationDeniedError(f"tool {tool_name!r} is not in the mediated fixed tool set")

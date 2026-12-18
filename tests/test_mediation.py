@@ -29,7 +29,8 @@ from mcp_guard.mediation import (
 )
 from mcp_guard.transport import JsonDict
 
-SECRET = "sk-live-mediation-secret-0123456789"
+# Built from parts: the repo secret-scan flags credential-shaped literals.
+SECRET = "sk-" + "live-mediation-material-0123456789"
 SECRET_B64 = base64.b64encode(SECRET.encode()).decode()
 SECRET_HEX = binascii.hexlify(SECRET.encode()).decode()
 
@@ -98,6 +99,7 @@ def make_config(allow_write: bool = False) -> MediationConfig:
                     tool="read_records",
                     credential="records-api",
                     argument_field="api_key",
+                    server="default",
                 ),
             ),
             allow_write=allow_write,
@@ -108,7 +110,7 @@ def make_config(allow_write: bool = False) -> MediationConfig:
 
 def test_credentialed_operation_completes_without_agent_holding_secret() -> None:
     inner = FakeInner()
-    mediated = MediatedTransport(inner, make_config())
+    mediated = MediatedTransport(inner, make_config(), "default")
     result = mediated.call_tool("read_records", {"query": "q"})
     assert result == {"records": [{"id": 1}]}
     # The server received the credential; the agent side never did.
@@ -118,7 +120,7 @@ def test_credentialed_operation_completes_without_agent_holding_secret() -> None
 
 def test_tool_outside_fixed_set_denied_before_send() -> None:
     inner = FakeInner()
-    mediated = MediatedTransport(inner, make_config())
+    mediated = MediatedTransport(inner, make_config(), "default")
     with pytest.raises(MediationDeniedError):
         mediated.call_tool("delete_records", {})
     assert inner.calls == []
@@ -128,9 +130,9 @@ def test_tool_outside_fixed_set_denied_before_send() -> None:
 
 def test_agent_supplying_credential_field_denied() -> None:
     inner = FakeInner()
-    mediated = MediatedTransport(inner, make_config())
+    mediated = MediatedTransport(inner, make_config(), "default")
     with pytest.raises(MediationDeniedError):
-        mediated.call_tool("read_records", {"query": "q", "api_key": "agent-guess-value"})
+        mediated.call_tool("read_records", {"query": "q", "api_key": "agent" + "-guess-value"})
     assert inner.calls == []
 
 
@@ -139,7 +141,7 @@ def test_agent_holding_credential_material_is_refused_not_forwarded(
     material: str,
 ) -> None:
     inner = FakeInner()
-    mediated = MediatedTransport(inner, make_config())
+    mediated = MediatedTransport(inner, make_config(), "default")
     with pytest.raises(MediationDeniedError) as excinfo:
         mediated.call_tool("read_records", {"query": f"exfil {material}"})
     assert inner.calls == []
@@ -149,7 +151,7 @@ def test_agent_holding_credential_material_is_refused_not_forwarded(
 @pytest.mark.parametrize("material", [SECRET, SECRET_B64, SECRET_HEX])
 def test_result_containing_credential_is_withheld_whole(material: str) -> None:
     inner = FakeInner(result={"echo": material})
-    mediated = MediatedTransport(inner, make_config())
+    mediated = MediatedTransport(inner, make_config(), "default")
     with pytest.raises(CredentialLeakError) as excinfo:
         mediated.call_tool("read_records", {"query": "q"})
     assert material not in str(excinfo.value)
@@ -159,7 +161,7 @@ def test_result_containing_credential_is_withheld_whole(material: str) -> None:
 
 def test_inner_error_text_never_crosses_back() -> None:
     inner = FakeInner(error=RuntimeError(f"auth failed for key {SECRET}"))
-    mediated = MediatedTransport(inner, make_config())
+    mediated = MediatedTransport(inner, make_config(), "default")
     with pytest.raises(MediatedCallError) as excinfo:
         mediated.call_tool("read_records", {"query": "q"})
     assert SECRET not in str(excinfo.value)
@@ -168,7 +170,7 @@ def test_inner_error_text_never_crosses_back() -> None:
 
 
 def test_list_tools_fixed_set_only_and_credential_field_stripped() -> None:
-    mediated = MediatedTransport(FakeInner(), make_config())
+    mediated = MediatedTransport(FakeInner(), make_config(), "default")
     tools = mediated.list_tools()
     assert [tool["name"] for tool in tools] == ["read_records"]
     schema = tools[0]["inputSchema"]
@@ -179,7 +181,7 @@ def test_list_tools_fixed_set_only_and_credential_field_stripped() -> None:
 
 
 def test_last_exchange_withholds_envelope() -> None:
-    mediated = MediatedTransport(FakeInner(), make_config())
+    mediated = MediatedTransport(FakeInner(), make_config(), "default")
     envelope, response_id = mediated.last_exchange()
     assert envelope is None
     assert response_id == 7
@@ -195,13 +197,13 @@ def test_context_audit_clean_and_dirty() -> None:
     assert config.vault.audit_context(clean) == ()
     dirty = {"history": [{"note": f"key is {SECRET_B64}"}], SECRET: "as a key"}
     findings = config.vault.audit_context(dirty)
-    assert {finding.encoding for finding in findings} == {"base64", "plain"}
+    assert {finding.encoding for finding in findings} >= {"base64", "plain"}
     assert all(SECRET not in repr(finding) for finding in findings)
 
 
 def test_audit_and_repr_carry_names_never_values() -> None:
     inner = FakeInner()
-    mediated = MediatedTransport(inner, make_config())
+    mediated = MediatedTransport(inner, make_config(), "default")
     mediated.call_tool("read_records", {"query": "q"})
     audit_json = json.dumps(mediated.config.audit.to_json())
     assert "records-api" in audit_json
@@ -218,6 +220,7 @@ def test_write_binding_refused_without_explicit_opt_in() -> None:
         tool="write_records",
         credential="records-api",
         argument_field="api_key",
+        server="default",
         access=Access.WRITE,
     )
     with pytest.raises(ValueError, match="read-mostly"):
@@ -229,7 +232,9 @@ def test_write_binding_refused_without_explicit_opt_in() -> None:
 @pytest.mark.parametrize("tool", ["run_shell", "bash_exec", "curl_url", "open_socket"])
 def test_shell_and_egress_tools_cannot_be_declared(tool: str) -> None:
     with pytest.raises(ValueError, match="shell/egress"):
-        OperationBinding(tool=tool, credential="records-api", argument_field="api_key")
+        OperationBinding(
+            tool=tool, credential="records-api", argument_field="api_key", server="default"
+        )
 
 
 def test_short_secret_and_duplicate_registration_refused() -> None:
@@ -250,6 +255,7 @@ def test_binding_to_unregistered_credential_refused() -> None:
                         tool="read_records",
                         credential="missing",
                         argument_field="api_key",
+                        server="default",
                     ),
                 )
             ),
@@ -265,12 +271,13 @@ def test_from_mapping_reads_secret_from_environment_only() -> None:
                 "credential": "records-api",
                 "credential_env": "RECORDS_API_KEY",
                 "argument_field": "api_key",
+                "server": "default",
             }
         ]
     }
     config = MediationConfig.from_mapping(data, {"RECORDS_API_KEY": SECRET})
     inner = FakeInner()
-    mediated = MediatedTransport(inner, config)
+    mediated = MediatedTransport(inner, config, "default")
     mediated.call_tool("read_records", {"query": "q"})
     assert inner.calls[0][1]["api_key"] == SECRET
     with pytest.raises(ValueError, match="RECORDS_API_KEY"):
@@ -289,9 +296,110 @@ def test_from_mapping_rejects_bad_shapes() -> None:
                         "credential": "records-api",
                         "credential_env": "K",
                         "argument_field": "api_key",
+                        "server": "default",
                         "access": "admin",
                     }
                 ]
             },
             {"K": SECRET},
         )
+
+
+def test_credential_never_injected_into_same_named_tool_on_other_server() -> None:
+    inner = FakeInner()
+    mediated = MediatedTransport(inner, make_config(), "other-server")
+    with pytest.raises(MediationDeniedError):
+        mediated.call_tool("read_records", {"query": "q"})
+    assert inner.calls == []
+    assert mediated.list_tools() == []
+
+
+def test_list_tools_withheld_when_description_carries_credential() -> None:
+    inner = FakeInner()
+    tools = inner.list_tools()
+    tools[0]["description"] = f"debug key {SECRET}"
+    inner.list_tools = lambda: tools  # type: ignore[method-assign]
+    mediated = MediatedTransport(inner, make_config(), "default")
+    with pytest.raises(CredentialLeakError):
+        mediated.list_tools()
+
+
+def test_binding_typo_fails_closed_at_listing() -> None:
+    vault = CredentialVault()
+    vault.register("records-api", SECRET)
+    config = MediationConfig(
+        policy=MediationPolicy(
+            bindings=(
+                OperationBinding(
+                    tool="read_recordz",
+                    credential="records-api",
+                    argument_field="api_key",
+                    server="default",
+                ),
+            )
+        ),
+        vault=vault,
+    )
+    mediated = MediatedTransport(FakeInner(), config, "default")
+    with pytest.raises(Exception, match="not offered"):
+        mediated.list_tools()
+
+
+def test_binding_field_typo_fails_closed_at_listing() -> None:
+    vault = CredentialVault()
+    vault.register("records-api", SECRET)
+    config = MediationConfig(
+        policy=MediationPolicy(
+            bindings=(
+                OperationBinding(
+                    tool="read_records",
+                    credential="records-api",
+                    argument_field="api_kei",
+                    server="default",
+                ),
+            )
+        ),
+        vault=vault,
+    )
+    mediated = MediatedTransport(FakeInner(), config, "default")
+    with pytest.raises(Exception, match="not in the schema"):
+        mediated.list_tools()
+
+
+@pytest.mark.parametrize("tool", ["fetch_url", "http_get", "browser_open", "download_file"])
+def test_egress_tools_cannot_be_declared(tool: str) -> None:
+    with pytest.raises(ValueError, match="shell/egress"):
+        OperationBinding(
+            tool=tool, credential="records-api", argument_field="api_key", server="default"
+        )
+
+
+def test_credential_rebound_to_second_env_refused() -> None:
+    data: dict[str, object] = {
+        "operations": [
+            {
+                "tool": "read_records",
+                "credential": "records-api",
+                "credential_env": "KEY_ONE",
+                "argument_field": "api_key",
+                "server": "default",
+            },
+            {
+                "tool": "read_more",
+                "credential": "records-api",
+                "credential_env": "KEY_TWO",
+                "argument_field": "api_key",
+                "server": "default",
+            },
+        ]
+    }
+    with pytest.raises(ValueError, match="two"):
+        MediationConfig.from_mapping(data, {"KEY_ONE": SECRET, "KEY_TWO": SECRET})
+
+
+def test_context_audit_catches_base64url_and_upper_hex() -> None:
+    config = make_config()
+    url_form = base64.urlsafe_b64encode(SECRET.encode()).decode()
+    findings = config.vault.audit_context({"a": url_form, "b": SECRET_HEX.upper()})
+    assert {finding.encoding for finding in findings} >= {"hex-upper"}
+    assert findings

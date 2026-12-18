@@ -402,10 +402,13 @@ contract alone.
 `src/mcp_guard/mediation.py` is the layer that holds credential
 material so the agent never does. The operator declares a fixed
 read-mostly tool set (`--mediation` on the gateway subcommand): each
-operation binds one tool to one credential and one argument field the
-mediator owns. Secrets resolve from the mediation process's own
+operation binds one server and tool to one credential and one argument
+field the mediator owns, so a credential is never injected into a
+same-named tool on another server. Bindings are validated against the
+server's offered tools and schema at listing; a typo fails closed. Secrets resolve from the mediation process's own
 environment (`credential_env` names the variable), never from the
-file and never from the agent. The lifecycle wraps every task
+file and never from the agent, and the consumed variables are scrubbed
+from the gateway environment so spawned servers do not inherit them. The lifecycle wraps every task
 transport in a `MediatedTransport`; the agent requests an operation
 and receives the result only, while the credential is injected into
 the outbound arguments below the agent boundary.
@@ -425,7 +428,8 @@ arbitrary agent context carries no registered secret in any checked
 encoding, reporting credential name, path, and encoding, never the
 value. The mediation audit log records tool, credential name, access,
 and outcome only, and prints in the gateway closing line as
-`mediation_audit`.
+`mediation_audit`; every closing line also carries
+`mediation_enabled`, so an unmediated session never looks mediated.
 
 Boundaries: mediation assumes the agent lane is a model context
 behind the gateway, not arbitrary code execution in this process;

@@ -571,7 +571,7 @@ class Lifecycle:
                 # teardown, listing, and calls all run mediated; the
                 # wrapper delegates start/stop/liveness to the inner.
                 transport: ServerTransport = (
-                    MediatedTransport(raw_transport, self._mediation)
+                    MediatedTransport(raw_transport, self._mediation, name)
                     if self._mediation is not None
                     else raw_transport
                 )
