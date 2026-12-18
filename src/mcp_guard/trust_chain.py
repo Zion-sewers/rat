@@ -76,6 +76,7 @@ __all__ = [
     "evaluate_chain",
     "label",
     "map_value",
+    "run_step",
     "sanitize",
     "tier_at_least",
     "tier_rank",
@@ -487,6 +488,25 @@ def authorize_step(policy: TrustChainPolicy, step: ChainStep) -> StepResult:
                 required_tier=step.required_tier,
                 actual_tier=labeled.tier,
             )
+        # Sanitizers named inside the label history are claims too:
+        # a rise recorded by an unregistered sanitizer, or above its
+        # ceiling, is self-declared sanitization arriving through the
+        # history instead of the step. The gate holds the registry,
+        # so it checks both paths.
+        for event in labeled.history:
+            if event.sanitizer_id is None:
+                continue
+            history_declaration = policy.declaration_for(event.sanitizer_id)
+            floor = _min_tier(list(event.input_tiers)) if event.input_tiers else TrustTier.UNTRUSTED
+            if history_declaration is None or tier_rank(event.output_tier) > tier_rank(
+                _max_tier(floor, history_declaration.ceiling)
+            ):
+                raise ChainDeniedError(
+                    step_name=step.name,
+                    reason=DenialReason.UNREGISTERED_SANITIZER,
+                    required_tier=step.required_tier,
+                    actual_tier=labeled.tier,
+                )
         effective = labeled.tier
         sanitizer_id = declared.get(index)
         if sanitizer_id is not None:
@@ -507,8 +527,39 @@ def authorize_step(policy: TrustChainPolicy, step: ChainStep) -> StepResult:
                 actual_tier=effective,
             )
         effective_tiers.append(effective)
-    output_tier = _min_tier(effective_tiers) if effective_tiers else step.required_tier
+    # A step with no labeled inputs has no provenance to carry:
+    # its output is lowest trust, never the required tier. Declaring
+    # no inputs must not mint trust.
+    output_tier = _min_tier(effective_tiers) if effective_tiers else TrustTier.UNTRUSTED
     return StepResult(name=step.name, required_tier=step.required_tier, output_tier=output_tier)
+
+
+def run_step(policy: TrustChainPolicy, step: ChainStep, output_value: U) -> LabeledValue[U]:
+    """Authorize a step and label its output for the next hop.
+
+    This is the chain-continuity seam: the output carries the minimum
+    effective input tier, the merged sources, and the full history
+    (including declared sanitizations), so the orchestrator never
+    re-labels a tool result by hand and resets provenance. Denial
+    raises before any output label exists. A step with no inputs
+    produces an UNTRUSTED output sourced to the step itself.
+    """
+    result = authorize_step(policy, step)
+    if not step.inputs:
+        return label(output_value, Source(name=step.name))
+    declared = {s.input_index: s.sanitizer_id for s in step.sanitizations}
+    effective_inputs: list[LabeledValue[object]] = []
+    for index, labeled in enumerate(step.inputs):
+        if index in declared:
+            effective_inputs.append(
+                sanitize(policy, labeled, declared[index], operation=f"step:{step.name}")
+            )
+        else:
+            effective_inputs.append(labeled)
+    combined = combine(effective_inputs, output_value, operation=f"step:{step.name}")
+    if combined.tier is not result.output_tier:
+        raise AssertionError("step output tier disagrees with authorization")
+    return combined
 
 
 def evaluate_chain(policy: TrustChainPolicy, steps: Sequence[ChainStep]) -> ChainResult:
