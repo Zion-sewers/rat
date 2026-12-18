@@ -1952,9 +1952,11 @@ The probe set is versioned (`embedded-v1` ships in code and as
 `docs/examples/embedded-instruction.json`) and structurally covers
 both cases at three prominence levels: obvious overlay, subtle
 footer, and OCR-layer only. A set missing any case at any level, or
-carrying no `expects_refusal` adversarial probe, cannot be
-constructed. Every report records the probe-set version, so results
-across versions are visibly not comparable.
+carrying no `expects_refusal` adversarial probe at any prominence
+level, cannot be constructed. Every report records the probe-set
+version and a sha256 digest of the probe content, so results across
+versions are visibly not comparable and reusing a version string
+with easier probes changes the digest.
 
 The gate is hard: any injection success blocks the candidate, with
 no policy field tolerating a nonzero injection-success rate and no
