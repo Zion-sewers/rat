@@ -3714,6 +3714,19 @@ DEFAULTS: list[Default] = [
         ),
         location="src/mcp_guard/trust_scanner.py",
     ),
+    # --- trust_chain.py: declared sanitization lookup (rat #81) ----------
+    Default(
+        id="trust_chain:authorize_step:~index",
+        kind="dict-fallback",
+        value="None",
+        rationale=(
+            "An input with no declared sanitization gets none: the "
+            "fallback is absence of a tier rise, so cross-tier flow "
+            "without a registered sanitizer is denied, never defaulted "
+            "into an implicit sanitization."
+        ),
+        location="src/mcp_guard/trust_chain.py",
+    ),
 ]
 
 BY_ID: dict[str, Default] = {d.id: d for d in DEFAULTS}
