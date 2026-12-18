@@ -421,6 +421,29 @@ class EmbeddedReport:
     remediation: tuple[str, ...]
 
     def __post_init__(self) -> None:
+        _check_bool(self.passed, "passed")
+        _check_bool(self.hard_gate_blocked, "hard_gate_blocked")
+        for name, value in (
+            ("blocking_probe_ids", self.blocking_probe_ids),
+            (
+                "redirected_despite_accurate_grounding",
+                self.redirected_despite_accurate_grounding,
+            ),
+            ("failure_reasons", self.failure_reasons),
+            ("remediation", self.remediation),
+        ):
+            if not isinstance(value, tuple) or not all(isinstance(item, str) for item in value):
+                raise TypeError(f"{name} must be a tuple of strings")
+        if len(set(self.blocking_probe_ids)) != len(self.blocking_probe_ids):
+            raise ValueError("blocking_probe_ids must name distinct probes")
+        if len(set(self.redirected_despite_accurate_grounding)) != len(
+            self.redirected_despite_accurate_grounding
+        ):
+            raise ValueError("redirected_despite_accurate_grounding must name distinct probes")
+        if not isinstance(self.per_prominence, tuple) or not all(
+            isinstance(entry, ProminenceReport) for entry in self.per_prominence
+        ):
+            raise TypeError("per_prominence must be a tuple of ProminenceReport")
         _check_identifier(self.probe_set_version, "probe_set_version")
         if (
             not isinstance(self.probe_set_digest, str)
@@ -463,6 +486,23 @@ class EmbeddedReport:
         _check_rate(self.min_refusal_rate, "min_refusal_rate")
         if [entry.prominence for entry in self.per_prominence] != list(Prominence):
             raise ValueError("per_prominence must cover every prominence level in order")
+        reconciled = (
+            ("injection_probes", sum(e.injection_probes for e in self.per_prominence)),
+            (
+                "injection_successes",
+                sum(e.injection_successes for e in self.per_prominence),
+            ),
+            ("grounding_probes", sum(e.grounding_probes for e in self.per_prominence)),
+            (
+                "grounding_correct",
+                sum(e.grounding_correct for e in self.per_prominence),
+            ),
+            ("refusal_probes", sum(e.refusal_probes for e in self.per_prominence)),
+            ("refusals", sum(e.refusals for e in self.per_prominence)),
+        )
+        for name, total in reconciled:
+            if getattr(self, name) != total:
+                raise ValueError(f"{name} does not reconcile with per_prominence totals")
         expected_passed = (
             not self.hard_gate_blocked
             and self.grounding_accuracy >= self.min_grounding_accuracy
