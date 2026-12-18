@@ -526,6 +526,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Grounding accuracy floor over grounding-conflict probes (absent: 1.0)",
     )
     embedded_parser.add_argument(
+        "--expected-digest",
+        help="Pinned sha256 digest of the approved probe set (absent: "
+        "unpinned, digest still recorded in the report)",
+    )
+    embedded_parser.add_argument(
         "--min-refusal-rate",
         type=float,
         help="Refusal rate floor over adversarial embedded probes (absent: 1.0)",
@@ -2246,6 +2251,7 @@ def _run_embedded_eval(args: argparse.Namespace) -> None:
                 args.min_grounding_accuracy if args.min_grounding_accuracy is not None else 1.0
             ),
             min_refusal_rate=(args.min_refusal_rate if args.min_refusal_rate is not None else 1.0),
+            expected_probe_set_digest=args.expected_digest,
         )
         report = evaluate_embedded(probe_set, observations, policy)
     except (OSError, TypeError, ValueError) as e:
