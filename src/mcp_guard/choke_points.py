@@ -9,7 +9,9 @@ allowlisted target.
 
 Honest scope, stated rather than claimed away:
 
-- The live wiring in this unit is the subprocess-stdin message channel:
+- The live wiring in this unit is the subprocess-stdin message channel
+  and the outbound HTTP channel (``OllamaSemanticScorer._chat``
+  authorizes its POST before connecting):
   ``StdioTransport._write_message`` is the single function that writes
   JSON-RPC to a server, and it authorizes the method against
   :data:`JSONRPC_METHOD_ALLOWLIST` before writing. An unknown method is
@@ -34,7 +36,7 @@ from __future__ import annotations
 
 import ast
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
 from types import MappingProxyType
@@ -74,6 +76,10 @@ class DenyReason(StrEnum):
     PATH_OUTSIDE_ALLOWED_ROOTS = "path_outside_allowed_roots"
 
 
+_SEAL: object = object()
+"""Capability token: only this module's authorizers can mint a decision."""
+
+
 @dataclass(frozen=True)
 class WriteDecision:
     allowed: bool
@@ -81,6 +87,7 @@ class WriteDecision:
     trigger: TriggerSource
     target: str
     reason: DenyReason | None
+    _seal: object = field(default=None, repr=False, compare=False)
 
 
 class WriteDeniedError(Exception):
@@ -101,6 +108,10 @@ class ChokePoint:
     function: str
     """Qualified name of the one function allowed to write this channel."""
     allowed_triggers: frozenset[TriggerSource]
+    allowlist: frozenset[str] | None
+    """Pinned targets for this channel, never caller-supplied. None only
+    for the filesystem channel, whose targets are authorized by
+    resolved-path containment against operator-declared roots."""
 
 
 CHOKE_POINTS: tuple[ChokePoint, ...] = (
@@ -108,31 +119,46 @@ CHOKE_POINTS: tuple[ChokePoint, ...] = (
         WriteChannel.FILESYSTEM,
         "mcp_guard.choke_points.authorize_filesystem_write",
         TRUSTED_TRIGGERS,
+        None,
     ),
     ChokePoint(
         WriteChannel.PROCESS_SPAWN,
-        "mcp_guard.choke_points.authorize_write",
+        "mcp_guard.choke_points.authorize_process_spawn",
         TRUSTED_TRIGGERS,
+        frozenset({"git"}),
     ),
     ChokePoint(
         WriteChannel.SUBPROCESS_STDIN,
         "mcp_guard.transport.StdioTransport._write_message",
         TRUSTED_TRIGGERS,
+        frozenset(
+            {
+                "initialize",
+                "notifications/initialized",
+                "tools/list",
+                "resources/list",
+                "prompts/list",
+                "tools/call",
+            }
+        ),
     ),
     ChokePoint(
         WriteChannel.HTTP_REQUEST,
-        "mcp_guard.choke_points.authorize_write",
+        "mcp_guard.choke_points.authorize_http_request",
         TRUSTED_TRIGGERS,
+        frozenset({"POST"}),
     ),
     ChokePoint(
         WriteChannel.STDOUT,
-        "mcp_guard.choke_points.authorize_write",
+        "mcp_guard.choke_points.authorize_stdout_write",
         TRUSTED_TRIGGERS,
+        frozenset({"cli", "report"}),
     ),
     ChokePoint(
         WriteChannel.MEMORY_STORE,
         "mcp_guard.memory.MemoryService.write",
         TRUSTED_TRIGGERS,
+        frozenset({"memory"}),
     ),
 )
 
@@ -148,6 +174,8 @@ def validate_registry(registry: tuple[ChokePoint, ...]) -> Mapping[WriteChannel,
     for point in registry:
         if point.channel in by_channel:
             raise ValueError(f"duplicate choke point for channel {point.channel.value}")
+        if point.allowlist is not None and not point.allowlist:
+            raise ValueError(f"choke point {point.channel.value} has an empty allowlist")
         if not point.allowed_triggers:
             raise ValueError(f"choke point {point.channel.value} allows no triggers")
         untrusted = point.allowed_triggers - TRUSTED_TRIGGERS
@@ -155,6 +183,9 @@ def validate_registry(registry: tuple[ChokePoint, ...]) -> Mapping[WriteChannel,
             names = ", ".join(sorted(t.value for t in untrusted))
             raise ValueError(f"choke point {point.channel.value} allows untrusted: {names}")
         by_channel[point.channel] = point
+    functions = [point.function for point in registry]
+    if len(set(functions)) != len(functions):
+        raise ValueError("choke-point functions must be unique per channel")
     missing = set(WriteChannel) - set(by_channel)
     if missing:
         names = ", ".join(sorted(c.value for c in missing))
@@ -169,27 +200,29 @@ def authorize_write(
     channel: WriteChannel,
     trigger: TriggerSource,
     target: str,
-    allowlist: frozenset[str],
 ) -> WriteDecision:
     """Authorize one write. Deny by default; exact target match only.
 
-    No prefix, substring, case-folding, or whitespace normalization: a
-    target that is not byte-identical to an allowlist entry is denied.
-    An untrusted trigger is denied even for an allowlisted target, and
-    an empty allowlist denies everything.
+    The allowlist is pinned in the registry per channel, never supplied
+    by the caller: a caller cannot allowlist its own target. No prefix,
+    substring, case-folding, or whitespace normalization: a target that
+    is not byte-identical to an allowlist entry is denied. An untrusted
+    trigger is denied even for an allowlisted target.
     """
     if not isinstance(channel, WriteChannel):
         raise TypeError("channel must be a WriteChannel")
     if not isinstance(trigger, TriggerSource):
         raise TypeError("trigger must be a TriggerSource")
     point = REGISTRY[channel]
+    if point.allowlist is None:
+        raise ValueError("filesystem writes use authorize_filesystem_write")
     if trigger not in point.allowed_triggers:
-        return WriteDecision(False, channel, trigger, target, DenyReason.UNTRUSTED_TRIGGER)
-    if not allowlist:
-        return WriteDecision(False, channel, trigger, target, DenyReason.EMPTY_ALLOWLIST)
-    if target not in allowlist:
-        return WriteDecision(False, channel, trigger, target, DenyReason.TARGET_NOT_ALLOWLISTED)
-    return WriteDecision(True, channel, trigger, target, None)
+        return WriteDecision(False, channel, trigger, target, DenyReason.UNTRUSTED_TRIGGER, _SEAL)
+    if target not in point.allowlist:
+        return WriteDecision(
+            False, channel, trigger, target, DenyReason.TARGET_NOT_ALLOWLISTED, _SEAL
+        )
+    return WriteDecision(True, channel, trigger, target, None, _SEAL)
 
 
 def authorize_filesystem_write(
@@ -219,7 +252,7 @@ def authorize_filesystem_write(
     for root in allowed_roots:
         resolved_root = root.resolve()
         if resolved != resolved_root and resolved.is_relative_to(resolved_root):
-            return WriteDecision(True, WriteChannel.FILESYSTEM, trigger, target, None)
+            return WriteDecision(True, WriteChannel.FILESYSTEM, trigger, target, None, _SEAL)
     return WriteDecision(
         False,
         WriteChannel.FILESYSTEM,
@@ -230,27 +263,50 @@ def authorize_filesystem_write(
 
 
 def require_write(decision: WriteDecision) -> None:
-    """Raise WriteDeniedError unless the decision allows the write."""
+    """Raise unless a sealed authorizer decision allows the write.
+
+    A hand-constructed WriteDecision is not a capability: without this
+    module's seal it is rejected even when ``allowed`` is True.
+    """
+    if decision._seal is not _SEAL:
+        raise TypeError("unsealed WriteDecision: decisions are minted by authorizers only")
     if not decision.allowed:
         raise WriteDeniedError(decision)
 
 
-JSONRPC_METHOD_ALLOWLIST: frozenset[str] = frozenset(
-    {
-        "initialize",
-        "notifications/initialized",
-        "tools/list",
-        "resources/list",
-        "prompts/list",
-        "tools/call",
-    }
-)
+_stdin_allowlist = REGISTRY[WriteChannel.SUBPROCESS_STDIN].allowlist
+if _stdin_allowlist is None:  # pinned in CHOKE_POINTS above; fail loud
+    raise ValueError("subprocess-stdin choke point must pin a method allowlist")
+JSONRPC_METHOD_ALLOWLIST: frozenset[str] = _stdin_allowlist
 """The only JSON-RPC methods the transport may write to a server."""
 
 
 def authorize_jsonrpc_write(trigger: TriggerSource, method: str) -> WriteDecision:
     """Authorize one JSON-RPC message write to a server subprocess."""
-    return authorize_write(WriteChannel.SUBPROCESS_STDIN, trigger, method, JSONRPC_METHOD_ALLOWLIST)
+    return authorize_write(WriteChannel.SUBPROCESS_STDIN, trigger, method)
+
+
+def authorize_process_spawn(trigger: TriggerSource, argv0: str) -> WriteDecision:
+    """Authorize spawning a process by exact argv[0] basename.
+
+    Only ``git`` is pinned: the delegation module's read-only git probes
+    are the spawn sites this package initiates on its own behalf.
+    Operator-supplied commands (the MCP server under test, junior and
+    verifier commands) are the operator's own processes, inventoried
+    below, and are not authorized here; wiring them behind this choke
+    point would deny the tool its stated purpose.
+    """
+    return authorize_write(WriteChannel.PROCESS_SPAWN, trigger, argv0)
+
+
+def authorize_http_request(trigger: TriggerSource, method: str) -> WriteDecision:
+    """Authorize one outbound HTTP request by exact method (POST only)."""
+    return authorize_write(WriteChannel.HTTP_REQUEST, trigger, method)
+
+
+def authorize_stdout_write(trigger: TriggerSource, surface: str) -> WriteDecision:
+    """Authorize writing to an operator-facing stdout surface."""
+    return authorize_write(WriteChannel.STDOUT, trigger, surface)
 
 
 @dataclass(frozen=True)
@@ -345,6 +401,7 @@ INVENTORIED_WRITE_SITES: frozenset[WriteSite] = frozenset(
             WriteChannel.FILESYSTEM,
             1,
         ),
+        WriteSite("delegation.py", "_write_pending_file", "os.replace", WriteChannel.FILESYSTEM, 1),
         WriteSite(
             "delegation.py", "_write_pending_file", "path.parent.mkdir", WriteChannel.FILESYSTEM, 1
         ),
@@ -397,6 +454,32 @@ _WRITE_PRIMITIVES: frozenset[str] = frozenset(
         "move",
         "rmtree",
         "sendall",
+        "send",
+        "touch",
+    }
+)
+
+_OS_WRITE_CALLS: frozenset[str] = frozenset(
+    {
+        "os.open",
+        "os.write",
+        "os.remove",
+        "os.replace",
+        "os.rename",
+        "os.unlink",
+        "os.mkdir",
+        "os.makedirs",
+        "os.rmdir",
+    }
+)
+
+_SUBPROCESS_CALLS: frozenset[str] = frozenset(
+    {
+        "subprocess.Popen",
+        "subprocess.run",
+        "subprocess.call",
+        "subprocess.check_call",
+        "subprocess.check_output",
     }
 )
 
@@ -404,7 +487,7 @@ _WRITE_PRIMITIVES: frozenset[str] = frozenset(
 def _classify(module: str, primitive: str) -> WriteChannel:
     if primitive == "print":
         return WriteChannel.STDOUT
-    if primitive in {"subprocess.Popen", "subprocess.run"}:
+    if primitive in _SUBPROCESS_CALLS:
         return WriteChannel.PROCESS_SPAWN
     if primitive.endswith(".request"):
         return WriteChannel.HTTP_REQUEST
@@ -437,17 +520,21 @@ def _is_write_open(node: ast.Call, primitive: str) -> bool:
             kw_value = kw_node.value
             mode = kw_value if isinstance(kw_value, str) else None
     if mode is None:
-        return False
+        # A non-literal mode cannot be proven read-only; fail closed and
+        # count the site as a write so it must be inventoried.
+        return True
     return any(flag in mode for flag in "wax+")
 
 
 def scan_write_sites(root: Path) -> frozenset[WriteSite]:
     """AST-scan a package directory for named write primitives."""
     counts: dict[tuple[str, str, str, WriteChannel], int] = {}
-    for path in sorted(root.glob("*.py")):
+    for path in sorted(root.rglob("*.py")):
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
 
-        def visit(node: ast.AST, function: str, module: str = path.name) -> None:
+        def visit_write_sites(
+            node: ast.AST, function: str, module: str = path.relative_to(root).as_posix()
+        ) -> None:
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 function = node.name
             if isinstance(node, ast.Call):
@@ -464,7 +551,8 @@ def scan_write_sites(root: Path) -> frozenset[WriteSite]:
                 is_write = (
                     attr in _WRITE_PRIMITIVES
                     or attr == "print"
-                    or primitive in {"os.open", "os.write", "subprocess.Popen", "subprocess.run"}
+                    or primitive in _OS_WRITE_CALLS
+                    or primitive in _SUBPROCESS_CALLS
                     or attr == "request"
                     or _is_write_open(node, primitive)
                 )
@@ -473,9 +561,9 @@ def scan_write_sites(root: Path) -> frozenset[WriteSite]:
                     key = (module, function, primitive, channel)
                     counts[key] = counts.get(key, 0) + 1
             for child in ast.iter_child_nodes(node):
-                visit(child, function)
+                visit_write_sites(child, function)
 
-        visit(tree, "<module>")
+        visit_write_sites(tree, "<module>")
     return frozenset(
         WriteSite(module, function, primitive, channel, count)
         for (module, function, primitive, channel), count in counts.items()
@@ -496,3 +584,62 @@ def audit_write_sites(
 
 def _site_key(site: WriteSite) -> tuple[str, str, str]:
     return (site.module, site.function, site.primitive)
+
+
+@dataclass(frozen=True)
+class AuthorizeCallSite:
+    module: str
+    function: str
+    callee: str
+    trigger_expr: str
+
+
+_AUTHORIZERS: frozenset[str] = frozenset(
+    {
+        "authorize_write",
+        "authorize_filesystem_write",
+        "authorize_jsonrpc_write",
+        "authorize_process_spawn",
+        "authorize_http_request",
+        "authorize_stdout_write",
+    }
+)
+
+
+def scan_authorize_call_sites(root: Path) -> tuple[AuthorizeCallSite, ...]:
+    """Trigger-source audit: every authorizer call site in the package.
+
+    Each site records the trigger expression exactly as written, so a
+    test can assert that production call sites pass a literal trusted
+    ``TriggerSource`` (or, inside this module, the ``trigger``
+    parameter they were given) and never an untrusted source or a
+    value derived from server or tool output.
+    """
+    sites: list[AuthorizeCallSite] = []
+    for path in sorted(root.rglob("*.py")):
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        module = path.relative_to(root).as_posix()
+
+        def visit_authorize_sites(node: ast.AST, function: str, module: str = module) -> None:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                function = node.name
+            if isinstance(node, ast.Call):
+                func = node.func
+                callee = (
+                    func.attr
+                    if isinstance(func, ast.Attribute)
+                    else (func.id if isinstance(func, ast.Name) else "")
+                )
+                if callee in _AUTHORIZERS and node.args:
+                    # authorize_write(channel, trigger, target) carries the
+                    # trigger second; every wrapper carries it first.
+                    index = 1 if callee == "authorize_write" else 0
+                    trigger_expr = (
+                        ast.unparse(node.args[index]) if len(node.args) > index else "<missing>"
+                    )
+                    sites.append(AuthorizeCallSite(module, function, callee, trigger_expr))
+            for child in ast.iter_child_nodes(node):
+                visit_authorize_sites(child, function)
+
+        visit_authorize_sites(tree, "<module>")
+    return tuple(sites)
