@@ -4453,6 +4453,17 @@ DEFAULTS: list[Default] = [
         ),
         location="src/mcp_guard/guard_absence.py",
     ),
+    Default(
+        id="guard_absence:WindowSummary.__post_init__:~event.kind",
+        kind="dict-fallback",
+        value="0",
+        rationale=(
+            "Event aggregation for the summary invariant starts each "
+            "unseen absence kind at zero, then must equal the declared "
+            "absent_by_kind breakdown exactly."
+        ),
+        location="src/mcp_guard/guard_absence.py",
+    ),
 ]
 
 BY_ID: dict[str, Default] = {d.id: d for d in DEFAULTS}
