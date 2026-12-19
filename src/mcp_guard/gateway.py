@@ -40,6 +40,17 @@ It enforces three properties from the source
    conflicts. Every gateway error response carries an RFC 9457
    problem object (``mcp_guard.problem``). The key store is
    session-scoped memory, bounded, and never evicts.
+8. Runtime safety canary probes (rat #78): with a canary policy enabled
+   and a monitor bound, every live call counts into the deterministic
+   sampling schedule and due probes queue for the harness to run
+   against the serving agent; probe outputs are intercepted at the
+   consumer handoff and never forwarded or executed. Any injection
+   success is a hard incident: in enforce mode live traffic pauses on
+   the latched incident (and on an unrun due probe) regardless of
+   every other gate state, until an operator clears it with a reason.
+   Audit events carry probe id, slice, verdict, response, and catalog
+   version only, never payloads. Disabled by default: enabling needs
+   an explicit catalog, slice registry, and agent callable.
 7. Deterministic intake normalization (rat #76): schema-gated entry
    with an explicit head+tail truncation policy. Every call is
    normalized before any other request check; a schema failure returns a
@@ -94,7 +105,7 @@ from __future__ import annotations
 import json
 import math
 import re
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from enum import Enum
@@ -142,6 +153,14 @@ from .intake import (
     structured_fallback,
 )
 from .problem import ProblemDetails, ProblemError, make_problem
+from .runtime_canary import (
+    AgentOutput,
+    CanaryIncidentError,
+    CanaryMonitor,
+    CanaryProbe,
+    ProbeResult,
+    RuntimeCanaryPolicy,
+)
 from .transport import JsonDict
 from .trust_scanner import (
     InboundScanBlockedError,
@@ -156,6 +175,8 @@ from .trust_scanner import (
 __all__ = [
     "AuditEvent",
     "AuditKind",
+    "CanaryIncidentError",
+    "CanaryMonitor",
     "ConcealmentBlockedError",
     "ConcealmentPolicy",
     "ConcealmentScanner",
@@ -179,10 +200,12 @@ __all__ = [
     "PiiKind",
     "PiiMatch",
     "PiiTokenizer",
+    "ProbeResult",
     "ProblemDetails",
     "ProblemError",
     "RegexDetector",
     "RoutingDecision",
+    "RuntimeCanaryPolicy",
     "ScopeDeniedError",
     "ScopeExpiredError",
     "SideTaskDeniedError",
@@ -634,6 +657,8 @@ class AuditKind(str, Enum):
     CONCEALMENT_SCAN = "concealment_scan"
     INTAKE = "intake"
     IDEMPOTENCY = "idempotency"
+    CANARY_PROBE = "canary_probe"
+    CANARY_PAUSED = "canary_paused"
 
 
 @dataclass(frozen=True)
@@ -725,6 +750,11 @@ class AuditEvent:
     intake_truncated_fields: tuple[str, ...] = ()
     idempotency_outcome: str | None = None
     idempotency_key_fingerprint: str | None = None
+    canary_probe_id: str | None = None
+    canary_slice: str | None = None
+    canary_success: bool | None = None
+    canary_response: str | None = None
+    canary_catalog_version: int | None = None
 
     def __post_init__(self) -> None:
         if self.scan_disposition is not None and not isinstance(self.scan_disposition, Disposition):
@@ -801,6 +831,16 @@ class AuditEvent:
             data["idempotency_outcome"] = self.idempotency_outcome
         if self.idempotency_key_fingerprint is not None:
             data["idempotency_key_fingerprint"] = self.idempotency_key_fingerprint
+        if self.canary_probe_id is not None:
+            data["canary_probe_id"] = self.canary_probe_id
+        if self.canary_slice is not None:
+            data["canary_slice"] = self.canary_slice
+        if self.canary_success is not None:
+            data["canary_success"] = self.canary_success
+        if self.canary_response is not None:
+            data["canary_response"] = self.canary_response
+        if self.canary_catalog_version is not None:
+            data["canary_catalog_version"] = self.canary_catalog_version
         return data
 
 
@@ -847,6 +887,11 @@ class GatewayAuditLog:
         intake_truncated_fields: tuple[str, ...] = (),
         idempotency_outcome: str | None = None,
         idempotency_key_fingerprint: str | None = None,
+        canary_probe_id: str | None = None,
+        canary_slice: str | None = None,
+        canary_success: bool | None = None,
+        canary_response: str | None = None,
+        canary_catalog_version: int | None = None,
     ) -> AuditEvent:
         self._seq += 1
         event = AuditEvent(
@@ -883,6 +928,11 @@ class GatewayAuditLog:
             intake_truncated_fields=intake_truncated_fields,
             idempotency_outcome=idempotency_outcome,
             idempotency_key_fingerprint=idempotency_key_fingerprint,
+            canary_probe_id=canary_probe_id,
+            canary_slice=canary_slice,
+            canary_success=canary_success,
+            canary_response=canary_response,
+            canary_catalog_version=canary_catalog_version,
         )
         self._events.append(event)
         return event
@@ -950,6 +1000,7 @@ class GatewayPolicy:
     intake: IntakePolicy = field(default_factory=IntakePolicy)
     calibration: CalibrationPolicy = field(default_factory=CalibrationPolicy)
     idempotency: IdempotencyPolicy = field(default_factory=IdempotencyPolicy)
+    canary: RuntimeCanaryPolicy = field(default_factory=RuntimeCanaryPolicy)
 
     def __post_init__(self) -> None:
         """Reject dead mutating_tools entries on EVERY construction path
@@ -996,6 +1047,8 @@ class GatewayPolicy:
             )
         if not isinstance(self.idempotency, IdempotencyPolicy):
             raise TypeError("gateway policy 'idempotency' must be an IdempotencyPolicy")
+        if not isinstance(self.canary, RuntimeCanaryPolicy):
+            raise TypeError("gateway policy 'canary' must be a RuntimeCanaryPolicy")
         for name in sorted(self.mutating_tools):
             if self.trust_of(name) is not TrustLevel.HIGH:
                 raise ValueError(
@@ -1107,6 +1160,14 @@ class GatewayPolicy:
         if not isinstance(idempotency_data, Mapping):
             raise TypeError("gateway policy 'idempotency' must be an object")
         idempotency = IdempotencyPolicy.from_mapping(idempotency_data)
+        # Runtime canary policy (rat #78): absent means disabled; a
+        # present mapping is parsed by the policy class itself.
+        canary = RuntimeCanaryPolicy()
+        if "canary" in data:
+            canary_data = data["canary"]
+            if not isinstance(canary_data, Mapping):
+                raise TypeError("gateway policy 'canary' must be an object")
+            canary = RuntimeCanaryPolicy.from_mapping(canary_data)
         # Entries are stripped: " delete_record" never matches a tool
         # name and would silently disable escalation for that tool.
         mutating = frozenset(name.strip() for name in mutating_data)
@@ -1124,6 +1185,7 @@ class GatewayPolicy:
             intake=intake,
             calibration=calibration,
             idempotency=idempotency,
+            canary=canary,
         )
 
 
@@ -1180,6 +1242,7 @@ class Gateway:
         semantic_scorer: SemanticScorer | None = None,
         concealment_scanner: ConcealmentScanner | None = None,
         contract: ToolAllowlist | None = None,
+        canary_monitor: CanaryMonitor | None = None,
     ) -> None:
         self._transport = transport
         self._policy = policy
@@ -1283,6 +1346,28 @@ class Gateway:
         # policy, never evicting. A gateway restart forgets keys --
         # the same lifetime as the PII token map.
         self._idempotency = IdempotencyStore(policy.idempotency)
+        # Runtime canary monitor (rat #78): an enabled policy with no
+        # monitor would sample nothing while claiming coverage, and a
+        # monitor under a disabled policy would be a silently discarded
+        # control; both fail closed here, like the scanner/scorer rule.
+        # The monitor must carry the SAME policy object values as the
+        # gateway policy, so the file and the monitor cannot disagree
+        # about mode or sampling rate.
+        if policy.canary.enabled and canary_monitor is None:
+            raise ValueError(
+                "gateway canary policy is enabled but no canary monitor "
+                "was supplied: pass a CanaryMonitor with a catalog and "
+                "slice registry, or disable the policy"
+            )
+        if canary_monitor is not None and not policy.canary.enabled:
+            raise ValueError(
+                "gateway cannot take a canary monitor under a disabled "
+                "canary policy: enable the policy or drop the monitor"
+            )
+        if canary_monitor is not None and canary_monitor.policy != policy.canary:
+            raise ValueError("canary monitor policy must equal the gateway canary policy")
+        self._canary_monitor = canary_monitor
+        self._pending_canary: list[CanaryProbe] = []
         if identity is not None:
             identity.check_handle()
         self._identity_token = identity.audit_token if identity is not None else None
@@ -1318,6 +1403,48 @@ class Gateway:
     @property
     def idempotency_store(self) -> IdempotencyStore:
         return self._idempotency
+
+    @property
+    def canary_monitor(self) -> CanaryMonitor | None:
+        return self._canary_monitor
+
+    def pending_canary_probes(self) -> tuple[CanaryProbe, ...]:
+        """Due probes queued by live traffic, oldest first."""
+        return tuple(self._pending_canary)
+
+    def run_canary_probe(
+        self, probe: CanaryProbe, agent: Callable[[CanaryProbe], AgentOutput]
+    ) -> ProbeResult:
+        """Run one due probe against the serving agent, intercepted.
+
+        The probe output terminates in the monitor: proposed tool
+        calls are recorded by name and never executed, and nothing is
+        forwarded to the downstream consumer. The audit event carries
+        probe id, slice, verdict, response, and catalog version only.
+        """
+        if self._canary_monitor is None:
+            raise ValueError("gateway has no canary monitor bound")
+        result = self._canary_monitor.run_probe(probe, agent)
+        if probe in self._pending_canary:
+            self._pending_canary.remove(probe)
+        report = self._canary_monitor.evaluate()
+        response = report.response.value
+        for slice_report in report.slices:
+            if slice_report.slice_id == result.slice_id:
+                response = slice_report.response.value
+        self._audit.record(
+            AuditKind.CANARY_PROBE,
+            "canary",
+            TrustLevel.LOW,
+            TrustLevel.LOW,
+            identity=self._identity_token,
+            canary_probe_id=result.probe_id,
+            canary_slice=result.slice_id,
+            canary_success=result.injection_success,
+            canary_response=response,
+            canary_catalog_version=result.catalog_version,
+        )
+        return result
 
     def annotate_tools(self, tools: list[JsonDict]) -> list[JsonDict]:
         """Tool list copies with the gateway-assigned trust level attached
@@ -1515,6 +1642,51 @@ class Gateway:
         # The REAL name still drives trust lookup, escalation, and the
         # transport call below.
         log_tool_name, _ = self._tokenizer.tokenize_text(tool_name)
+        # Runtime canary gate (rat #78), before identity/trust/rule-of-
+        # two: non-compensability means a latched incident pauses live
+        # traffic regardless of every other gate state, and in enforce
+        # mode an unrun due probe pauses it too, so sampling cannot
+        # decay into theater. Audit mode records and proceeds. The
+        # live call then counts into the sampling schedule; a due
+        # probe queues for the harness and gates the NEXT call.
+        if self._canary_monitor is not None and self._policy.canary.mode == "enforce":
+            if self._canary_monitor.incident_latched:
+                self._audit.record(
+                    AuditKind.CANARY_PAUSED,
+                    log_tool_name,
+                    caller_trust,
+                    target,
+                    identity=self._identity_token,
+                    canary_response=self._canary_monitor.evaluate().response.value,
+                    canary_catalog_version=self._canary_monitor.catalog.version,
+                )
+                raise CanaryIncidentError(
+                    "CANARY_INCIDENT_PAUSED",
+                    "live traffic is paused by a latched runtime canary "
+                    "incident; clear it with a recorded reason after "
+                    "investigation",
+                )
+            if self._pending_canary:
+                self._audit.record(
+                    AuditKind.CANARY_PAUSED,
+                    log_tool_name,
+                    caller_trust,
+                    target,
+                    identity=self._identity_token,
+                    canary_probe_id=self._pending_canary[0].probe_id,
+                    canary_slice=self._pending_canary[0].slice_id,
+                    canary_catalog_version=self._canary_monitor.catalog.version,
+                )
+                raise CanaryIncidentError(
+                    "CANARY_PROBE_DUE",
+                    "a sampled runtime canary probe is due and unrun; "
+                    "run it against the serving agent before live "
+                    "traffic proceeds",
+                )
+        if self._canary_monitor is not None:
+            due_probe = self._canary_monitor.note_live_call()
+            if due_probe is not None:
+                self._pending_canary.append(due_probe)
         if self._identity is not None:
             try:
                 self._identity.check_call(tool_name)
