@@ -4512,6 +4512,39 @@ DEFAULTS: list[Default] = [
         ),
         location="src/mcp_guard/rejection.py",
     ),
+    # --- worker_shutdown.py (rat #94) -----------------------------------
+    Default(
+        id="worker_shutdown:_worker_loop:except:Exception",
+        kind="except-path",
+        value="Exception",
+        rationale=(
+            "A handler failure is recorded as a failed WorkerResult and the "
+            "worker keeps draining; it is never a dead worker or a swallowed "
+            "error, and it blocks scan completion downstream."
+        ),
+        location="src/mcp_guard/worker_shutdown.py",
+    ),
+    Default(
+        id="worker_shutdown:ScanStateStore.read:except:(OSError, UnicodeDecodeError, json.JSONDecodeError)",
+        kind="except-path",
+        value="(OSError, UnicodeDecodeError, json.JSONDecodeError)",
+        rationale=(
+            "Missing or torn scan state raises ScanStateError: the gate "
+            "fails closed and nothing defaults to a complete verdict."
+        ),
+        location="src/mcp_guard/worker_shutdown.py",
+    ),
+    Default(
+        id="worker_shutdown:ScanStateStore.read:except:ValueError",
+        kind="except-path",
+        value="ValueError",
+        rationale=(
+            "A structurally invalid record (forged complete with failures, "
+            "bool counts, bad scan id) is refused as ScanStateError, never "
+            "repaired into a verdict."
+        ),
+        location="src/mcp_guard/worker_shutdown.py",
+    ),
 ]
 
 BY_ID: dict[str, Default] = {d.id: d for d in DEFAULTS}

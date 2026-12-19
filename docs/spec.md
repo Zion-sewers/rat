@@ -2083,6 +2083,41 @@ fail-closed (`parse_routing_policy_record`, `parse_work_item_record`,
 `parse_expert_record`, `parse_input_contract_record`): unknown or
 missing keys are rejected, never defaulted.
 
+## Poison-Pill Shutdown Discipline (rat #94)
+
+Guard workers exit on a sentinel taken from their queue. The sentinel
+is `Ellipsis`, never `object()`: an `object()` instance loses identity
+through pickle, so a worker in another process never recognises the
+pill and never exits, and in-process tests cannot catch that.
+`worker_shutdown.require_serialization_identity_safe` refuses every
+non-Ellipsis candidate at pool construction.
+
+- `GuardWorkerPool` runs spawn-process workers. Work travels in a
+  `(seq, payload)` envelope, so an `Ellipsis` payload is data, not a
+  shutdown signal. `shutdown` enqueues one pill per worker behind all
+  submitted work: FIFO order means each worker finishes its in-flight
+  item and queued items ahead of its pill, then exits. Workers that
+  miss the caller's timeout are terminated and the report says
+  `drained=False`; a clean exit is never claimed falsely.
+- A handler exception is a recorded failed `WorkerResult`; the pool
+  keeps draining.
+- Persisted scan state (`ScanStateStore`) is written `scan-incomplete`
+  the moment a scan begins, atomically (temp file, fsync, replace).
+  `mark_complete` is the only path to `complete` and refuses when any
+  item failed or the scan was interrupted. `require_complete` is the
+  gate: incomplete, missing, torn, or forged records raise; nothing
+  defaults to complete.
+- `install_sigterm_guard` persists `scan-incomplete` with
+  `interrupted=True` on SIGTERM, then restores the default
+  disposition and re-raises, so the process still dies by SIGTERM.
+- Three chaos scenarios with detection rules ship as typed data
+  (`CHAOS_SCENARIOS`, feeding #63): SIGTERM mid-scan, worker handler
+  failure, stuck-worker shutdown timeout. Each requires the persisted
+  state to read `scan-incomplete`.
+
+Boundaries: handler and payloads must be picklable (spawn);
+`mark_complete` trusts caller counts beyond the zero-failure check.
+
 ## Payload Taxonomy
 
 ### Shell Injection (`shell_injection`)
