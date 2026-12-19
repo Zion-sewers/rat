@@ -25,16 +25,20 @@ consecutive runs emits a cleanup prompt; flake-tagged records are
 exempt from the prompt but still require a bug reference and owner.
 
 Boundaries, stated plainly:
-- The tracker is a caller-supplied lookup from bug reference to
-  ``BugState``. This module does not talk to a tracker, and a lookup
-  that cannot answer returns ``BugState.UNKNOWN``: the suppression
-  stays in force, no cleanup prompt is emitted, and the suite does
-  not read green, because an unverified suppression is exactly the
-  silent skip this lifecycle exists to prevent.
-- Streaks are caller-persisted state. The report carries the streaks
-  to persist for the next run; this module stores nothing between
-  runs, so a caller that drops the streaks restarts the sustained
-  count rather than fabricating one.
+- The tracker is a lookup from bug reference to ``BugState``.
+  ``GitHubTracker`` is the shipped adapter: it resolves
+  ``owner/repo#N`` references against the GitHub API and maps every
+  transport or parse failure to ``BugState.UNKNOWN``. An unknown
+  state keeps the suppression in force, emits no cleanup prompt,
+  and blocks a green reading, because an unverified suppression is
+  exactly the silent skip this lifecycle exists to prevent.
+- Streaks persist in a JSON file via ``load_streaks`` and
+  ``save_streaks``; the ``quarantine-audit`` CLI loads them before
+  the run and saves them after, and CI runs that CLI against the
+  repo's ``quarantine.json`` records file on every change, so
+  reconciliation happens in a real run, not only in tests. A caller
+  that drops the streak file restarts the sustained count rather
+  than fabricating one.
 - A check that raises is a failing check, active or quarantined. A
   check that returns a non-bool is a programming error and raises,
   because coercing it would invent a verdict.
@@ -46,22 +50,39 @@ Boundaries, stated plainly:
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+import json
+import os
+import re
+import sys
+import urllib.error
+import urllib.request
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from enum import Enum
 from functools import partial
+from pathlib import Path
 
-from mcp_guard.guard_absence import AbsencePolicy, ChaosScenario, run_scenario
+from mcp_guard.guard_absence import (
+    AbsencePolicy,
+    ChaosScenario,
+    build_default_scenarios,
+    run_scenario,
+)
 
 __all__ = [
     "BugState",
     "CheckResult",
     "CheckStatus",
+    "GitHubTracker",
     "QuarantineRecord",
     "SuiteReport",
+    "load_quarantine_records",
+    "load_streaks",
+    "main",
     "parse_quarantine_record",
     "run_quarantined_chaos_suite",
     "run_suite",
+    "save_streaks",
 ]
 
 
@@ -144,6 +165,7 @@ class QuarantineRecord:
 _RECORD_KEYS = frozenset(
     {"check", "bug_ref", "owner", "reason", "sustained_pass_threshold", "flake"}
 )
+_REQUIRED_KEYS = _RECORD_KEYS - {"flake"}
 
 
 def parse_quarantine_record(record: Mapping[str, object]) -> QuarantineRecord:
@@ -158,7 +180,7 @@ def parse_quarantine_record(record: Mapping[str, object]) -> QuarantineRecord:
     unknown = sorted(str(key) for key in record if key not in _RECORD_KEYS)
     if unknown:
         raise ValueError(f"unknown quarantine record keys: {', '.join(unknown)}")
-    missing = sorted(key for key in _RECORD_KEYS if key not in record)
+    missing = sorted(key for key in _REQUIRED_KEYS if key not in record)
     if missing:
         raise ValueError(f"quarantine record missing keys: {', '.join(missing)}")
     check_id = record["check"]
@@ -166,7 +188,7 @@ def parse_quarantine_record(record: Mapping[str, object]) -> QuarantineRecord:
     owner = record["owner"]
     reason = record["reason"]
     threshold = record["sustained_pass_threshold"]
-    flake = record["flake"]
+    flake = record.get("flake", False)
     if not isinstance(check_id, str):
         raise ValueError("check must be a string")  # noqa: TRY004 - parse failures are ValueError by contract
     if not isinstance(bug_ref, str):
@@ -211,12 +233,30 @@ class CheckResult:
             raise ValueError("a PASSED result must have passed")
         if self.status is CheckStatus.FAILED and self.passed:
             raise ValueError("a FAILED result must not have passed")
-        if self.status is CheckStatus.QUARANTINED and self.quarantine is None:
-            raise ValueError("a QUARANTINED result must carry its record")
+        if self.bug_state is not None and not isinstance(self.bug_state, BugState):
+            raise ValueError("bug_state must be a BugState or None")
+        if self.quarantine is not None and self.quarantine.check_id != self.check_id:
+            raise ValueError("quarantine record must bind to the result check")
+        if self.status is CheckStatus.QUARANTINED:
+            if self.quarantine is None:
+                raise ValueError("a QUARANTINED result must carry its record")
+            if self.bug_state not in (BugState.OPEN, BugState.UNKNOWN):
+                raise ValueError("a QUARANTINED result needs an open or unknown bug")
+        if (
+            self.status is not CheckStatus.QUARANTINED
+            and self.quarantine is not None
+            and not self.lifted
+        ):
+            raise ValueError("an active result with a record must be lifted")
         if self.lifted and self.bug_state is not BugState.CLOSED:
             raise ValueError("only a closed bug lifts a quarantine")
-        if self.cleanup_prompt and self.status is not CheckStatus.QUARANTINED:
-            raise ValueError("only a quarantined check prompts cleanup")
+        if self.cleanup_prompt:
+            if self.status is not CheckStatus.QUARANTINED or self.quarantine is None:
+                raise ValueError("only a quarantined check prompts cleanup")
+            if not self.passed or self.quarantine.flake:
+                raise ValueError("a cleanup prompt needs a sustained non-flake pass")
+            if self.streak_after < self.quarantine.sustained_pass_threshold:
+                raise ValueError("a cleanup prompt needs the threshold streak")
         if isinstance(self.streak_after, bool) or not isinstance(self.streak_after, int):
             raise ValueError("streak_after must be an integer")  # noqa: TRY004 - validation failures are ValueError by contract
         if self.streak_after < 0:
@@ -287,7 +327,44 @@ class SuiteReport:
 
     @property
     def is_green(self) -> bool:
-        return self.failed_count == 0 and self.tracker_unknown_count == 0
+        # A suite with zero active passes never reads green, even if
+        # every check is quarantined: green_total 0 is not green.
+        return self.passed_count > 0 and self.failed_count == 0 and self.tracker_unknown_count == 0
+
+    def to_dict(self) -> dict[str, object]:
+        """JSON report: quarantined listed separately, prompts named."""
+        return {
+            "total": self.total,
+            "passed": self.passed_count,
+            "failed": self.failed_count,
+            "quarantined": self.quarantined_count,
+            "green_total": self.green_total,
+            "is_green": self.is_green,
+            "tracker_unknown": self.tracker_unknown_count,
+            "cleanup_prompts": [
+                {
+                    "check": r.check_id,
+                    "bug_ref": r.quarantine.bug_ref if r.quarantine else None,
+                    "owner": r.quarantine.owner if r.quarantine else None,
+                    "streak": r.streak_after,
+                }
+                for r in self.results
+                if r.cleanup_prompt
+            ],
+            "lifted": [r.check_id for r in self.lifted],
+            "results": [
+                {
+                    "check": r.check_id,
+                    "status": r.status.value,
+                    "passed": r.passed,
+                    "bug_state": r.bug_state.value if r.bug_state else None,
+                    "lifted": r.lifted,
+                    "streak": r.streak_after,
+                    "cleanup_prompt": r.cleanup_prompt,
+                }
+                for r in self.results
+            ],
+        }
 
     def next_streaks(self) -> dict[str, int]:
         """Streaks to persist for still-quarantined checks."""
@@ -321,8 +398,11 @@ def run_suite(
     """
     if not checks:
         raise ValueError("cannot run an empty suite")
-    for check_id in checks:
-        _require_text(check_id, "check_id")
+    for check_id, check in checks.items():
+        if _require_text(check_id, "check_id") != check_id:
+            raise ValueError(f"check_id {check_id!r} must not carry padding")
+        if not callable(check):
+            raise ValueError(f"check {check_id} must be callable")  # noqa: TRY004 - validation failures are ValueError by contract
     records: dict[str, QuarantineRecord] = {}
     for candidate in quarantines:
         if not isinstance(candidate, QuarantineRecord):
@@ -340,11 +420,17 @@ def run_suite(
 
     streaks = {cid: prior_streaks.get(cid, 0) for cid in records}
     bug_states: dict[str, BugState] = {}
+    by_bug_ref: dict[str, BugState] = {}
     for check_id, rec in records.items():
-        state = tracker(rec.bug_ref)
-        if not isinstance(state, BugState):
-            raise ValueError(f"tracker must return a BugState for {rec.bug_ref}")  # noqa: TRY004 - validation failures are ValueError by contract
-        bug_states[check_id] = state
+        if rec.bug_ref not in by_bug_ref:
+            try:
+                state = tracker(rec.bug_ref)
+            except Exception:  # noqa: BLE001 - a tracker that raises cannot answer: UNKNOWN, never a lift
+                state = BugState.UNKNOWN
+            if not isinstance(state, BugState):
+                raise ValueError(f"tracker must return a BugState for {rec.bug_ref}")
+            by_bug_ref[rec.bug_ref] = state
+        bug_states[check_id] = by_bug_ref[rec.bug_ref]
 
     results: list[CheckResult] = []
     for check_id, check in checks.items():
@@ -427,3 +513,163 @@ def run_quarantined_chaos_suite(
 
 def _scenario_passed(scenario: ChaosScenario, policy: AbsencePolicy | None) -> bool:
     return run_scenario(scenario, policy=policy).passed
+
+
+_BUG_REF_RE = re.compile(r"^([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)#([0-9]+)$")
+
+
+class GitHubTracker:
+    """Tracker adapter resolving ``owner/repo#N`` via the GitHub API.
+
+    Every failure mode maps to UNKNOWN: a malformed reference, a
+    transport error, a non-200 answer, or a payload without a
+    recognizable state. UNKNOWN never lifts a suppression, so a
+    tracker outage cannot silently un-suppress or green a suite.
+    ``fetch_json`` is injectable so tests never touch the network;
+    the default fetch is stdlib urllib against api.github.com, with
+    ``GITHUB_TOKEN`` honored when present in the environment.
+    """
+
+    def __init__(
+        self,
+        fetch_json: Callable[[str], Mapping[str, object]] | None,
+    ) -> None:
+        self._fetch_json = fetch_json if fetch_json is not None else _github_fetch_json
+
+    def __call__(self, bug_ref: str) -> BugState:
+        match = _BUG_REF_RE.match(bug_ref)
+        if match is None:
+            return BugState.UNKNOWN
+        owner, repo, number = match.groups()
+        url = f"https://api.github.com/repos/{owner}/{repo}/issues/{number}"
+        try:
+            payload = self._fetch_json(url)
+        except Exception:  # noqa: BLE001 - any tracker failure is UNKNOWN, never a lift
+            return BugState.UNKNOWN
+        state = payload.get("state")
+        if state == "open":
+            return BugState.OPEN
+        if state == "closed":
+            return BugState.CLOSED
+        return BugState.UNKNOWN
+
+
+def _github_fetch_json(url: str) -> Mapping[str, object]:
+    headers = {
+        "Accept": "application/vnd.github+json",
+        "User-Agent": "mcp-guard-quarantine",
+    }
+    token = os.environ.get("GITHUB_TOKEN")
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    request = urllib.request.Request(url, headers=headers)
+    # Fixed https://api.github.com URL built from a regex-validated
+    # owner/repo#N reference; no caller-controlled scheme or host.
+    with urllib.request.urlopen(request, timeout=30) as response:  # nosec B310
+        payload: object = json.loads(response.read().decode("utf-8"))
+    if not isinstance(payload, dict):
+        raise ValueError("tracker payload must be a JSON object")  # noqa: TRY004 - parse failures are ValueError by contract
+    return payload
+
+
+def load_quarantine_records(path: Path) -> tuple[QuarantineRecord, ...]:
+    """Load the records file: a JSON list of quarantine records.
+
+    An invalid record fails the load loudly; there is no partial
+    load that suppresses some checks and drops others silently.
+    """
+    data: object = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(data, list):
+        raise ValueError("quarantine records file must hold a JSON list")  # noqa: TRY004 - parse failures are ValueError by contract
+    records: list[QuarantineRecord] = []
+    for item in data:
+        if not isinstance(item, dict):
+            raise ValueError("each quarantine record must be a JSON object")  # noqa: TRY004 - parse failures are ValueError by contract
+        records.append(parse_quarantine_record(item))
+    return tuple(records)
+
+
+def load_streaks(path: Path) -> dict[str, int]:
+    """Load persisted streaks; a missing file starts every count at 0."""
+    if not path.exists():
+        return {}
+    data: object = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError("streaks file must hold a JSON object")  # noqa: TRY004 - parse failures are ValueError by contract
+    streaks: dict[str, int] = {}
+    for check_id, streak in data.items():
+        if isinstance(streak, bool) or not isinstance(streak, int) or streak < 0:
+            raise ValueError(f"streak for {check_id} must be a non-negative integer")
+        streaks[str(check_id)] = streak
+    return streaks
+
+
+def save_streaks(path: Path, streaks: Mapping[str, int]) -> None:
+    """Persist streaks atomically: write beside, then replace."""
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(dict(streaks), indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    tmp.replace(path)
+
+
+def main(argv: Sequence[str]) -> int:
+    """Run the chaos battery under the repo's quarantine records.
+
+    Usage: quarantine-audit --records quarantine.json
+    --streaks quarantine-streaks.json --tracker github|none
+
+    Prints the suite report as JSON, cleanup prompts included with
+    owner and bug ref. Exit 0 when green, 1 when not green (the
+    report still prints), 2 on input errors. Streaks are loaded
+    before the run and saved after it, so sustained-pass counting
+    survives across runs. ``--tracker none`` reconciles nothing:
+    every record reads UNKNOWN and a quarantined suite cannot read
+    green, which is the honest offline behavior.
+    """
+    args = list(argv)
+    options: dict[str, str] = {}
+    while args:
+        flag = args.pop(0)
+        if flag not in ("--records", "--streaks", "--tracker") or not args:
+            print(f"quarantine-audit: bad argument {flag!r}", file=sys.stderr)
+            return 2
+        options[flag] = args.pop(0)
+    if set(options) != {"--records", "--streaks", "--tracker"}:
+        print(
+            "usage: quarantine-audit --records FILE --streaks FILE --tracker github|none",
+            file=sys.stderr,
+        )
+        return 2
+    if options["--tracker"] not in ("github", "none"):
+        print("quarantine-audit: --tracker must be github or none", file=sys.stderr)
+        return 2
+    records_path = Path(options["--records"])
+    streaks_path = Path(options["--streaks"])
+    try:
+        records = load_quarantine_records(records_path)
+        streaks = load_streaks(streaks_path)
+    except (OSError, ValueError) as error:
+        print(f"quarantine-audit input error: {error}", file=sys.stderr)
+        return 2
+    tracker: Callable[[str], BugState]
+    if options["--tracker"] == "github":
+        tracker = GitHubTracker(None)
+    else:
+        tracker = _unknown_tracker
+    try:
+        report = run_quarantined_chaos_suite(
+            build_default_scenarios(), records, tracker, streaks, None
+        )
+    except ValueError as error:
+        print(f"quarantine-audit input error: {error}", file=sys.stderr)
+        return 2
+    try:
+        save_streaks(streaks_path, report.next_streaks())
+    except OSError as error:
+        print(f"quarantine-audit streak save error: {error}", file=sys.stderr)
+        return 2
+    print(json.dumps(report.to_dict(), indent=2, sort_keys=True))
+    return 0 if report.is_green else 1
+
+
+def _unknown_tracker(bug_ref: str) -> BugState:
+    return BugState.UNKNOWN
