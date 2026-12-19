@@ -4547,9 +4547,9 @@ DEFAULTS: list[Default] = [
     ),
     # --- scope_oscillation.py: CLI input-error path (rat #102) --------
     Default(
-        id="scope_oscillation:main:except:(OSError, ValueError)",
+        id="scope_oscillation:main:except:(OSError, RecursionError, ValueError)",
         kind="except-path",
-        value="(OSError, ValueError)",
+        value="(OSError, RecursionError, ValueError)",
         rationale=(
             "An event log that cannot be read or parsed audits "
             "nothing and exits 2; there is no default log to fall "

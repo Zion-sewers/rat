@@ -2137,10 +2137,13 @@ not final contents.
   final scope. Persistent clauses are listed as present, never
   flagged. Exit-without-enter is not flagged; it is listed as
   unmatched so the gap stays visible.
-- Clause identity is normalized (whitespace collapsed, case folded),
+- Clause identity is normalized (NFC, whitespace collapsed, case
+  folded),
   so respelling cannot launder an oscillation; two clauses that
   differ only by case or spacing are one lifetime by design. Sessions are exact
-  and independent. Timestamps must be timezone-aware and
+  and independent (case-sensitive after stripping, unlike clause
+  ids). One exit closes a lifetime regardless of entry count;
+  re-entry is counted, not refcounted. Timestamps must be timezone-aware and
   non-decreasing within a session; an out-of-order event is refused
   with the ledger unchanged. Overflow past `MAX_EVENTS` raises
   instead of dropping history.

@@ -34,7 +34,7 @@ Two runnable surfaces, one ledger:
 
 Identity and ordering rules, chosen fail-closed:
 
-- Clause identity is normalized (whitespace collapsed, case folded),
+- Clause identity is normalized (NFC, whitespace collapsed, case folded),
   so an enter as ``"Injected-Override"`` and an exit as
   ``" injected-override "`` are the same clause and cannot launder an
   oscillation through respelling. The first entered spelling is kept
@@ -75,6 +75,7 @@ from __future__ import annotations
 
 import json
 import sys
+import unicodedata
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from datetime import datetime
@@ -83,6 +84,7 @@ from pathlib import Path
 
 __all__ = [
     "MAX_EVENTS",
+    "MAX_LOG_BYTES",
     "Oscillation",
     "OscillationReport",
     "PresentClause",
@@ -100,6 +102,11 @@ __all__ = [
 # Hard cap on recorded events per ledger. Overflow raises; history is
 # never dropped, because dropped history erases oscillations.
 MAX_EVENTS = 100_000
+
+# Hard cap on the CLI event-log file size, checked before reading.
+# The event cap cannot apply until the file is parsed, so an unbounded
+# read would let a hostile log exhaust memory before any gate runs.
+MAX_LOG_BYTES = 16 * 1024 * 1024
 
 
 class ScopeEventKind(str, Enum):
@@ -131,7 +138,10 @@ def _require_clause_id(value: object) -> str:
 
 
 def _clause_key(clause_id: str) -> str:
-    return " ".join(clause_id.split()).casefold()
+    # NFC first: composed and decomposed forms are the same text, and
+    # producers on different toolchains emit both. Without this, one
+    # lifetime splits into a persistent clause plus a ghost exit.
+    return unicodedata.normalize("NFC", " ".join(clause_id.split())).casefold()
 
 
 def _require_aware(value: object, label: str) -> datetime:
@@ -275,7 +285,8 @@ class ScopeLedger:
 
     One ledger may carry many sessions; lifetimes never cross session
     boundaries. ``report`` is a snapshot: recording may continue after
-    it, and earlier reports do not change.
+    it, and earlier reports do not change. Not thread-safe: one ledger
+    has one recording owner, like the lifecycle session it audits.
     """
 
     def __init__(self) -> None:
@@ -460,12 +471,15 @@ def main(argv: list[str]) -> int:
         print("usage: python -m mcp_guard.scope_oscillation <events.json>", file=sys.stderr)
         return 2
     try:
+        log_path = Path(argv[0])
+        if log_path.stat().st_size > MAX_LOG_BYTES:
+            raise ValueError("event log exceeds the size cap; nothing audited")
         record: object = json.loads(
-            Path(argv[0]).read_text(encoding="utf-8"),
+            log_path.read_text(encoding="utf-8"),
             object_pairs_hook=_reject_duplicate_keys,
         )
         report = audit_events(parse_events_record(record))
-    except (OSError, ValueError) as error:
+    except (OSError, RecursionError, ValueError) as error:
         print(f"input error: {error}", file=sys.stderr)
         return 2
     print(json.dumps(report_to_dict(report), indent=2, sort_keys=True))

@@ -152,6 +152,17 @@ class TestEvasionShapes:
         assert report.session_count == 2
         assert not report.flagged
 
+    def test_enter_exit_enter_flags_and_ends_present(self) -> None:
+        report = audit_events([enter("x", 0), exit_("x", 5), enter("x", 9)])
+        assert report.flagged
+        assert len(report.oscillations) == 1
+        assert [item.clause_id for item in report.present_at_end] == ["x"]
+
+    def test_nfc_and_nfd_spellings_are_one_lifetime(self) -> None:
+        report = audit_events([enter("caf\u00e9-clause", 0), exit_("cafe\u0301-clause", 5)])
+        assert report.flagged
+        assert report.unmatched_exits == ()
+
     def test_event_cap_refuses_instead_of_dropping_history(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -305,6 +316,16 @@ class TestCommandLineGate:
         bad = tmp_path / "bad.json"
         bad.write_text("{not json", encoding="utf-8")
         assert main([str(bad)]) == 2
+
+    def test_deeply_nested_json_exits_2_not_1(self, tmp_path: Path) -> None:
+        path = tmp_path / "deep.json"
+        path.write_text("[" * 100_000 + "]" * 100_000, encoding="utf-8")
+        assert main([str(path)]) == 2
+
+    def test_oversized_log_exits_2(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(scope_oscillation, "MAX_LOG_BYTES", 8)
+        path = self._write(tmp_path, {"events": []})
+        assert main([path]) == 2
 
     def test_duplicate_json_keys_refused(self, tmp_path: Path) -> None:
         path = tmp_path / "dup.json"
