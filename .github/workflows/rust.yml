@@ -1,0 +1,36 @@
+name: Rust
+# rat#104: cargo test + clippy -D warnings on every PR, pinned toolchain.
+# The job fails closed if the toolchain is missing: no silent skip.
+on: [push, pull_request]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  chaos-mitm:
+    name: chaos-mitm (cargo test + clippy)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: crates/chaos-mitm
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install pinned Rust toolchain
+        run: |
+          command -v rustup >/dev/null 2>&1 || { echo "rustup missing on runner"; exit 1; }
+          rustup toolchain install 1.85.0 --profile minimal --component clippy,rustfmt
+          rustup default 1.85.0
+      - name: Verify toolchain present (fail closed, never skip)
+        run: |
+          command -v cargo >/dev/null 2>&1 || { echo "cargo missing"; exit 1; }
+          command -v rustc >/dev/null 2>&1 || { echo "rustc missing"; exit 1; }
+          cargo --version
+          rustc --version
+          cargo clippy --version
+      - name: Format check
+        run: cargo fmt --check
+      - name: Clippy (warnings are errors)
+        run: cargo clippy --all-targets -- -D warnings
+      - name: Test
+        run: cargo test
