@@ -745,7 +745,8 @@ def _surface_prompts(report: SuiteReport) -> None:
     in_actions = os.environ.get("GITHUB_ACTIONS") == "true"
     for line in lines:
         if in_actions:
-            print(f"::warning title=quarantine::{line}", file=sys.stderr)
+            # Workflow commands are read from stdout by the runner.
+            print(f"::warning title=quarantine::{line}")
         else:
             print(line, file=sys.stderr)
     summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
