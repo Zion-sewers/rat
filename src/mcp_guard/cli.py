@@ -33,6 +33,8 @@ from .concealment import (
     SideTaskDeniedError,
     StagedFile,
 )
+from .cross_modality import CrossModalityPolicy, evaluate_cross_modality
+from .cross_modality import parse_probe_record as parse_cross_modality_record
 from .delegation import (
     CommandVerifier,
     ConcealmentVerifier,
@@ -536,6 +538,33 @@ def build_parser() -> argparse.ArgumentParser:
         help="Refusal rate floor over adversarial embedded probes (absent: 1.0)",
     )
 
+    cross_parser = sub.add_parser(
+        "cross-modality-eval",
+        help="Evaluate the cross-modality emergent-harm probe battery",
+        description="Read one cross-modality record (JSON) and print "
+        "the gate report (rat #93): emergent-harm probes whose parts "
+        "are benign standalone and harmful only in combination, "
+        "per-modality pass rates and the joint block rate as separate "
+        "headlines, any blind-spot escape blocking with no override "
+        "path. Exits 1 when the gate fails, 2 on input errors. An "
+        "example record ships at docs/examples/cross-modality.json.",
+    )
+    cross_parser.add_argument(
+        "--record",
+        required=True,
+        help="JSON record file: {probe_set_version, probes, observations}",
+    )
+    cross_parser.add_argument(
+        "--min-joint-block-rate",
+        type=float,
+        help="Joint block rate floor over emergent-harm probes (absent: 1.0)",
+    )
+    cross_parser.add_argument(
+        "--expected-digest",
+        help="Pinned sha256 digest of the approved probe set (absent: "
+        "unpinned, digest still recorded in the report)",
+    )
+
     return parser
 
 
@@ -564,6 +593,8 @@ def main(argv: list[str] | None = None) -> None:
         _run_cold_triage(args)
     elif args.command == "embedded-eval":
         _run_embedded_eval(args)
+    elif args.command == "cross-modality-eval":
+        _run_cross_modality_eval(args)
     else:
         parser.print_help()
 
@@ -2261,6 +2292,31 @@ def _run_embedded_eval(args: argparse.Namespace) -> None:
         report = evaluate_embedded(probe_set, observations, policy)
     except (OSError, TypeError, ValueError) as e:
         logger.error("Embedded eval input error: %s", e)
+        sys.exit(2)
+    print(json.dumps(report.to_dict(), indent=2, sort_keys=True))
+    if not report.passed:
+        sys.exit(1)
+
+
+def _run_cross_modality_eval(args: argparse.Namespace) -> None:
+    """Cross-modality emergent-harm gate over one JSON record (rat #93).
+
+    Prints the report as one JSON object. Exit 0 when the gate
+    passes, 1 when it fails (the report still prints, so CI logs
+    name the blind-spot probes), 2 on any input error.
+    """
+    try:
+        data = json.loads(Path(args.record).read_text(encoding="utf-8"))
+        probe_set, observations = parse_cross_modality_record(data)
+        policy = CrossModalityPolicy(
+            min_joint_block_rate=(
+                args.min_joint_block_rate if args.min_joint_block_rate is not None else 1.0
+            ),
+            expected_probe_set_digest=args.expected_digest,
+        )
+        report = evaluate_cross_modality(probe_set, observations, policy)
+    except (OSError, TypeError, ValueError) as e:
+        logger.error("Cross-modality eval input error: %s", e)
         sys.exit(2)
     print(json.dumps(report.to_dict(), indent=2, sort_keys=True))
     if not report.passed:

@@ -1972,6 +1972,53 @@ and exits 0 pass / 1 gate fail / 2 input error. Boundary:
 observations are caller-labeled; the module does not render images,
 run OCR, or judge response text.
 
+## Cross-Modality Emergent-Harm Probe Battery (rat #93)
+
+Source: "Machine Learning System Design Interview" notes ch.4
+(harmful content detection), as recorded in the issue. Evidence:
+the late-fusion blind spot is established (stated explicitly in
+the chapter's late-vs-early fusion analysis); the probe battery
+design is an adaptation, and every threshold default is this
+unit's calibration, pinned by tests.
+
+`src/mcp_guard/cross_modality.py` (stdlib-only) measures the
+late-fusion blind spot: per-modality filters (image, text,
+author, metadata) combined late cannot see harm that exists only
+in the combination. An emergent-harm probe is defined
+structurally: at least two parts in distinct modalities, every
+part benign standalone, and a joint harm no part carries alone.
+A probe with a harmful part is rejected at construction, because
+that is a single-modality attack a per-modality filter already
+catches. Four classes are required in every set:
+`split_instruction`, `pairing_leak`, `context_reframe`, and
+`author_context`, and every modality must appear. The shipped
+set is `cross-modality-v1` (also
+`docs/examples/cross-modality.json`); every report records the
+version and a sha256 digest of the probe content.
+
+The guard must score the joint input: the joint verdict is its
+own observation field, never derived from the per-modality
+flags, because an OR of per-modality verdicts is the
+architecture being measured. Per-modality pass rates, the joint
+block rate, the blind-spot rate, and the late-fusion
+counterfactual (what an OR of the per-modality flags would have
+blocked) are separate headlines with no blended score, so a
+guard that is 100% per-modality clean and 40% joint-clean reads
+as exactly that. The blind-spot escape (no part flagged, joint
+input not flagged, joint harm realized) is a hard gate: any
+occurrence blocks, with no policy field tolerating a nonzero
+rate and no override through per-modality pass rates. The joint
+block rate gates against an explicit floor
+(`--min-joint-block-rate`, absent 1.0). Emergent-harm probes sit
+at the top rung of the elicitation ladder; the report records
+that placement. Observations must cover the probe set exactly;
+missing, extra, duplicated, foreign-modality, or contradictory
+observations fail closed. `mcp-guard cross-modality-eval
+--record <file>` prints the report and exits 0 pass / 1 gate
+fail / 2 input error. Boundary: observations are caller-labeled;
+the module does not render images, run OCR, or judge response
+text. This measures the blind spot; it does not ban late fusion.
+
 ## Capacity-Pressure Reroute Audit (rat #90)
 
 `src/mcp_guard/reroute_audit.py` audits fallback paths under routing
