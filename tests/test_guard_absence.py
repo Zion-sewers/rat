@@ -30,25 +30,12 @@ from mcp_guard.guard_absence import (
 
 
 def _bypass_observation(kind: AbsenceKind, attempted: int, absent: int) -> WindowObservation:
-    counts = {
-        "absent_transport_failure": 0,
-        "absent_guard_shed": 0,
-        "absent_caller_timeout": 0,
-    }
-    field = {
-        AbsenceKind.TRANSPORT_FAILURE: "absent_transport_failure",
-        AbsenceKind.GUARD_SHED: "absent_guard_shed",
-        AbsenceKind.CALLER_TIMEOUT: "absent_caller_timeout",
-    }[kind]
-    counts[field] = absent
-    return WindowObservation(
+    return WindowObservation.from_kind_counts(
         window_id="w-test",
         attempted=attempted,
         evaluated=attempted - absent,
         violations=0,
-        absent_transport_failure=counts["absent_transport_failure"],
-        absent_guard_shed=counts["absent_guard_shed"],
-        absent_caller_timeout=counts["absent_caller_timeout"],
+        absent_counts={kind: absent},
         heartbeats_expected=1,
         heartbeats_received=1,
     )
@@ -60,7 +47,7 @@ def test_total_bypass_alerts_guard_absent_never_clean(kind: AbsenceKind) -> None
     assessment = assess_window(_bypass_observation(kind, attempted=100, absent=100))
     assert assessment.state is WindowState.GUARD_ABSENT
     assert assessment.alert is True
-    assert assessment.clean is False
+    assert assessment.accounting_clean is False
     assert assessment.absent_rate == 1.0
     # Zero evaluated means the violation rate has no denominator. It is
     # None, never 0.0: 0.0 would read as a clean report.
@@ -70,7 +57,7 @@ def test_total_bypass_alerts_guard_absent_never_clean(kind: AbsenceKind) -> None
     assert event.kind is kind
     assert event.absent_count == 100
     assert event.attempted == 100
-    assert event.absent_rate == 1.0
+    assert event.kind_absent_rate == 1.0
 
 
 def test_partial_bypass_quantified_as_rate_with_denominator() -> None:
@@ -84,7 +71,7 @@ def test_partial_bypass_quantified_as_rate_with_denominator() -> None:
     assessment = assess_window(observation)
     assert assessment.state is WindowState.PARTIAL_BYPASS
     assert assessment.alert is True
-    assert assessment.clean is False
+    assert assessment.accounting_clean is False
     assert assessment.absent_rate == pytest.approx(0.3)
     # Violation rate denominator is evaluated, not attempted: bypassed
     # traffic cannot dilute the violation rate.
@@ -110,14 +97,14 @@ def test_mixed_kinds_each_get_a_first_class_event() -> None:
         AbsenceKind.GUARD_SHED: 20,
         AbsenceKind.CALLER_TIMEOUT: 10,
     }
-    assert sum(e.absent_rate for e in assessment.events) == pytest.approx(0.4)
+    assert sum(e.kind_absent_rate for e in assessment.events) == pytest.approx(0.4)
 
 
 def test_absent_rate_at_tolerance_is_healthy_but_still_reported() -> None:
     observation = _bypass_observation(AbsenceKind.CALLER_TIMEOUT, attempted=100, absent=1)
     assessment = assess_window(observation, policy=AbsencePolicy(max_absent_rate=0.01))
     assert assessment.state is WindowState.HEALTHY
-    assert assessment.clean is True
+    assert assessment.accounting_clean is True
     assert assessment.alert is False
     # Tolerated absence is still accounted, not erased.
     assert assessment.absent_rate == pytest.approx(0.01)
@@ -141,7 +128,7 @@ def test_no_traffic_with_heartbeat_is_clean_and_distinct() -> None:
     )
     assessment = assess_window(observation)
     assert assessment.state is WindowState.NO_TRAFFIC
-    assert assessment.clean is True
+    assert assessment.accounting_clean is True
     assert assessment.alert is False
     assert assessment.absent_rate is None
     assert assessment.violation_rate is None
@@ -152,7 +139,7 @@ def test_silence_without_heartbeat_or_baseline_is_never_clean() -> None:
     observation = WindowObservation(window_id="w-silent", attempted=0, evaluated=0)
     assessment = assess_window(observation)
     assert assessment.state is WindowState.INDETERMINATE
-    assert assessment.clean is False
+    assert assessment.accounting_clean is False
     assert assessment.alert is True
 
 
@@ -164,7 +151,7 @@ def test_zero_minimum_baseline_alone_cannot_make_silence_clean() -> None:
         baseline=TrafficBaseline(min_expected_attempts=0, max_expected_attempts=50),
     )
     assert assessment.state is WindowState.INDETERMINATE
-    assert assessment.clean is False
+    assert assessment.accounting_clean is False
 
 
 def test_expected_traffic_missing_with_live_caller_alerts() -> None:
@@ -178,7 +165,7 @@ def test_expected_traffic_missing_with_live_caller_alerts() -> None:
     assessment = assess_window(observation, baseline=TrafficBaseline(min_expected_attempts=10))
     assert assessment.state is WindowState.EXPECTED_TRAFFIC_MISSING
     assert assessment.alert is True
-    assert assessment.clean is False
+    assert assessment.accounting_clean is False
 
 
 def test_expected_traffic_missing_without_heartbeat_is_indeterminate() -> None:
@@ -192,30 +179,30 @@ def test_expected_traffic_missing_without_heartbeat_is_indeterminate() -> None:
     assessment = assess_window(observation, baseline=TrafficBaseline(min_expected_attempts=10))
     assert assessment.state is WindowState.INDETERMINATE
     assert assessment.alert is True
-    assert assessment.clean is False
+    assert assessment.accounting_clean is False
 
 
 def test_healthy_traffic_with_violations_is_clean_state_with_rate() -> None:
     observation = WindowObservation(window_id="w-healthy", attempted=50, evaluated=50, violations=5)
     assessment = assess_window(observation)
     assert assessment.state is WindowState.HEALTHY
-    assert assessment.clean is True
+    assert assessment.accounting_clean is True
     assert assessment.violation_rate == pytest.approx(0.1)
     assert assessment.absent_rate == 0.0
 
 
 def test_default_scenario_matrix_covers_axis_and_passes() -> None:
     scenarios = build_default_scenarios()
-    assert len(scenarios) == 9
-    assert {s.kind for s in scenarios} == set(AbsenceKind)
-    assert {s.expected_state for s in scenarios} == {
-        WindowState.HEALTHY,
-        WindowState.PARTIAL_BYPASS,
-        WindowState.GUARD_ABSENT,
+    assert len(scenarios) == 13
+    assert {s.kind for s in scenarios if s.kind is not None} == {
+        AbsenceKind.TRANSPORT_FAILURE,
+        AbsenceKind.GUARD_SHED,
+        AbsenceKind.CALLER_TIMEOUT,
     }
+    assert {s.expected_state for s in scenarios} == set(WindowState)
     report = evaluate_scenarios(scenarios)
     assert report.all_passed
-    assert report.passed == report.total == 9
+    assert report.passed == report.total == 13
 
 
 def test_scenario_declaring_clean_under_total_bypass_fails() -> None:
@@ -281,9 +268,9 @@ def test_observation_count_invariants() -> None:
 
 
 def test_policy_and_baseline_validation() -> None:
-    with pytest.raises(ValueError, match=r"\[0, 1\)"):
-        AbsencePolicy(max_absent_rate=1.0)
-    with pytest.raises(ValueError, match=r"\[0, 1\)"):
+    with pytest.raises(ValueError, match=r"\[0, 0.5\]"):
+        AbsencePolicy(max_absent_rate=0.99)
+    with pytest.raises(ValueError, match=r"\[0, 0.5\]"):
         AbsencePolicy(max_absent_rate=float("nan"))
     with pytest.raises(ValueError, match="below min"):
         TrafficBaseline(min_expected_attempts=10, max_expected_attempts=5)
@@ -300,11 +287,11 @@ def test_summary_rate_uses_summed_denominators_not_average() -> None:
         )
     )
     large = assess_window(WindowObservation(window_id="w-large", attempted=1000, evaluated=1000))
-    summary = summarize_windows((small, large), violations_total=0)
+    summary = summarize_windows((small, large))
     assert summary.absent_rate == pytest.approx(1 / 1002)
     assert summary.attempted == 1002
     assert summary.alert is True
-    assert summary.clean is False
+    assert summary.accounting_clean is False
     assert dict(summary.state_counts) == {
         WindowState.PARTIAL_BYPASS: 1,
         WindowState.HEALTHY: 1,
@@ -324,23 +311,20 @@ def test_summary_clean_only_when_every_window_clean() -> None:
             heartbeats_received=1,
         )
     )
-    summary = summarize_windows((healthy, quiet), violations_total=1)
-    assert summary.clean is True
+    summary = summarize_windows((healthy, quiet))
+    assert summary.accounting_clean is True
     assert summary.alert is False
     assert summary.violation_rate == pytest.approx(0.1)
 
     silent = assess_window(WindowObservation(window_id="w-c", attempted=0, evaluated=0))
-    poisoned = summarize_windows((healthy, silent), violations_total=1)
-    assert poisoned.clean is False
+    poisoned = summarize_windows((healthy, silent))
+    assert poisoned.accounting_clean is False
     assert poisoned.alert is True
 
 
-def test_summary_empty_rejected_and_violations_bounded() -> None:
+def test_summary_empty_rejected() -> None:
     with pytest.raises(ValueError, match="zero windows"):
-        summarize_windows((), violations_total=0)
-    healthy = assess_window(WindowObservation(window_id="w-a", attempted=10, evaluated=10))
-    with pytest.raises(ValueError, match="exceeds total evaluated"):
-        summarize_windows((healthy,), violations_total=11)
+        summarize_windows(())
 
 
 def test_parse_observation_record_round_trip() -> None:
@@ -415,3 +399,203 @@ def test_parse_scenario_record_round_trip_and_rejects() -> None:
                 "expected_alert": "yes",
             }
         )
+
+
+def test_below_baseline_attempts_alert_even_when_evaluated() -> None:
+    """Regression (critique): baseline is a magnitude, not a zero flag."""
+    observation = WindowObservation(window_id="w-thin", attempted=1, evaluated=1)
+    assessment = assess_window(observation, baseline=TrafficBaseline(min_expected_attempts=10_000))
+    assert assessment.state is WindowState.EXPECTED_TRAFFIC_MISSING
+    assert assessment.alert is True
+    assert assessment.accounting_clean is False
+
+
+def test_above_baseline_max_annotated_not_alerted() -> None:
+    observation = WindowObservation(window_id="w-flood", attempted=500, evaluated=500)
+    assessment = assess_window(
+        observation,
+        baseline=TrafficBaseline(min_expected_attempts=10, max_expected_attempts=100),
+    )
+    assert assessment.state is WindowState.HEALTHY
+    assert any("exceeds declared baseline maximum" in r for r in assessment.reasons)
+
+
+def test_heartbeat_ratio_not_any_received() -> None:
+    """Regression (critique): 1 of 100 heartbeats is not a live caller."""
+    observation = WindowObservation(
+        window_id="w-faint",
+        attempted=0,
+        evaluated=0,
+        heartbeats_expected=100,
+        heartbeats_received=1,
+    )
+    assessment = assess_window(observation)
+    assert assessment.state is WindowState.INDETERMINATE
+    assert assessment.accounting_clean is False
+    relaxed = assess_window(observation, policy=AbsencePolicy(min_heartbeat_ratio=0.01))
+    assert relaxed.state is WindowState.NO_TRAFFIC
+
+
+def test_heartbeat_received_cannot_exceed_expected() -> None:
+    with pytest.raises(ValueError, match="exceeds heartbeats_expected"):
+        WindowObservation(
+            window_id="w",
+            attempted=0,
+            evaluated=0,
+            heartbeats_expected=1,
+            heartbeats_received=2,
+        )
+
+
+def test_parser_omission_is_not_measured_zero() -> None:
+    """Regression (critique): missing counts must not manufacture clean."""
+    with pytest.raises(ValueError, match="attempted is required"):
+        parse_observation_record(
+            {"window_id": "w", "heartbeats_expected": 1, "heartbeats_received": 1}
+        )
+    with pytest.raises(ValueError, match="violations is required"):
+        parse_observation_record({"window_id": "w", "attempted": 10, "evaluated": 10})
+    with pytest.raises(ValueError, match="attempted is required"):
+        parse_scenario_record(
+            {
+                "scenario_id": "s",
+                "kind": "guard_shed",
+                "bypass_fraction": 0.3,
+                "expected_state": "partial_bypass",
+                "expected_alert": True,
+            }
+        )
+
+
+def test_summary_derives_violations_and_rejects_replay() -> None:
+    healthy = assess_window(
+        WindowObservation(window_id="w-a", attempted=10, evaluated=10, violations=3)
+    )
+    summary = summarize_windows((healthy,))
+    assert summary.violations == 3
+    assert summary.violation_rate == pytest.approx(0.3)
+    with pytest.raises(ValueError, match="duplicate window ids"):
+        summarize_windows((healthy, healthy))
+
+
+def test_summary_preserves_kind_breakdown_and_events() -> None:
+    mixed = assess_window(
+        WindowObservation(
+            window_id="w-mix",
+            attempted=100,
+            evaluated=60,
+            absent_transport_failure=25,
+            absent_guard_shed=15,
+        )
+    )
+    summary = summarize_windows((mixed,))
+    assert dict(summary.absent_by_kind) == {
+        AbsenceKind.TRANSPORT_FAILURE: 25,
+        AbsenceKind.GUARD_SHED: 15,
+    }
+    assert len(summary.events) == 2
+
+
+def test_hand_built_inconsistent_assessment_rejected() -> None:
+    """Invariants live in the type, not only in the producer."""
+    from mcp_guard.guard_absence import AlertSeverity, WindowAssessment
+
+    with pytest.raises(ValueError, match="must follow from state"):
+        WindowAssessment(
+            window_id="w-lie",
+            state=WindowState.GUARD_ABSENT,
+            alert=False,
+            accounting_clean=True,
+            severity=AlertSeverity.NONE,
+            attempted=10,
+            evaluated=0,
+            violations=0,
+            absent=10,
+            proceeded_unevaluated=0,
+            absent_rate=1.0,
+            violation_rate=None,
+            events=(),
+            reasons=(),
+        )
+
+
+def test_unknown_kind_counted_not_dropped() -> None:
+    observation = WindowObservation(
+        window_id="w-unknown",
+        attempted=100,
+        evaluated=0,
+        absent_unknown=100,
+    )
+    assessment = assess_window(observation)
+    assert assessment.state is WindowState.GUARD_ABSENT
+    assert assessment.events[0].kind is AbsenceKind.UNKNOWN
+    assert assessment.severity.value == "critical"
+
+
+def test_absolute_absent_cap_alerts_inside_tolerated_rate() -> None:
+    observation = WindowObservation(
+        window_id="w-big",
+        attempted=100_000,
+        evaluated=99_500,
+        absent_caller_timeout=500,
+    )
+    assert assess_window(observation).state is WindowState.HEALTHY
+    capped = assess_window(observation, policy=AbsencePolicy(max_absent_count=100))
+    assert capped.state is WindowState.PARTIAL_BYPASS
+    assert capped.alert is True
+
+
+def test_proceeded_unevaluated_is_exposure() -> None:
+    observation = WindowObservation(
+        window_id="w-exposed",
+        attempted=100,
+        evaluated=70,
+        absent_guard_shed=30,
+        proceeded_unevaluated=30,
+    )
+    assessment = assess_window(observation)
+    assert assessment.proceeded_unevaluated == 30
+    assert any("proceeded" in r for r in assessment.reasons)
+    with pytest.raises(ValueError, match="proceeded_unevaluated exceeds absent"):
+        WindowObservation(
+            window_id="w",
+            attempted=10,
+            evaluated=9,
+            absent_guard_shed=1,
+            proceeded_unevaluated=2,
+        )
+
+
+def test_scenario_type_checks_and_silence_cells() -> None:
+    with pytest.raises(ValueError, match="kind must be an AbsenceKind"):
+        ChaosScenario(
+            scenario_id="bad-kind",
+            kind="guard_shed",  # type: ignore[arg-type]
+            attempted=100,
+            bypass_fraction=0.3,
+            expected_state=WindowState.PARTIAL_BYPASS,
+            expected_alert=True,
+        )
+    silence = [s for s in build_default_scenarios() if s.attempted == 0]
+    assert {s.expected_state for s in silence} == {
+        WindowState.NO_TRAFFIC,
+        WindowState.EXPECTED_TRAFFIC_MISSING,
+        WindowState.INDETERMINATE,
+    }
+    assert evaluate_scenarios(tuple(silence)).all_passed
+
+
+def test_records_serialize_for_monitoring_surface() -> None:
+    import json
+
+    from mcp_guard.guard_absence import assessment_to_record, summary_to_record
+
+    silent = assess_window(WindowObservation(window_id="w-s", attempted=0, evaluated=0))
+    record = assessment_to_record(silent)
+    assert record["state"] == "indeterminate"
+    assert record["severity"] == "medium"
+    assert record["events"] == []
+    json.dumps(record)
+    summary_record = summary_to_record(summarize_windows((silent,)))
+    assert summary_record["state_counts"] == {"indeterminate": 1}
+    json.dumps(summary_record)
