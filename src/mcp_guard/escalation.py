@@ -252,7 +252,7 @@ REDACTED = "<redacted>"
 # Segments that mark a secret wherever they appear in a name
 # (``client-secret``, ``SECRET_VALUE``, ``db-password``).
 _STRONG_SECRET_SEGMENTS = frozenset(
-    {"secret", "password", "passwd", "credential", "credentials"}
+    {"secret", "password", "passwd", "credential", "credentials", "authorization"}
 )
 # Segments that mark a secret only as the final segment
 # (``api-key``, ``access-token``), so ``--key-file`` (a path) and
@@ -285,6 +285,22 @@ _AUTH_SCHEME = re.compile(r"\b(Bearer|Basic)\s+\S+", re.IGNORECASE)
 _ASSIGNMENT = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)=(.*)$", re.DOTALL)
 # Header-Name: value at the start of a token.
 _HEADER_LINE = re.compile(r"^([A-Za-z][A-Za-z0-9-]*):\s*(.*)$", re.DOTALL)
+# URL query/fragment parameter: ?api_key=<value>&...
+_QUERY_PARAM = re.compile(r"([?&#;])([A-Za-z][A-Za-z0-9_-]*)=([^&#;\s]+)")
+# JSON config blob member: {"api_key": "<value>"}
+_JSON_MEMBER = re.compile(r'(")([A-Za-z][A-Za-z0-9_-]*)("\s*:\s*")[^"]*(")')
+
+
+def _redact_query_param(match: re.Match[str]) -> str:
+    if _name_is_secret(match.group(2)):
+        return f"{match.group(1)}{match.group(2)}={REDACTED}"
+    return match.group(0)
+
+
+def _redact_json_member(match: re.Match[str]) -> str:
+    if _name_is_secret(match.group(2)):
+        return f"{match.group(1)}{match.group(2)}{match.group(3)}{REDACTED}{match.group(4)}"
+    return match.group(0)
 
 
 def _name_is_secret(name: str) -> bool:
@@ -314,6 +330,8 @@ def _redact_token_text(token: str) -> str:
     header = _HEADER_LINE.match(token)
     if header and _name_is_secret(header.group(1)):
         return f"{header.group(1)}: {REDACTED}"
+    token = _QUERY_PARAM.sub(_redact_query_param, token)
+    token = _JSON_MEMBER.sub(_redact_json_member, token)
     token = _URL_USERINFO.sub(rf"\g<1>{REDACTED}@", token)
     token = _AUTH_SCHEME.sub(rf"\g<1> {REDACTED}", token)
     return _SECRET_SHAPE.sub(REDACTED, token)
