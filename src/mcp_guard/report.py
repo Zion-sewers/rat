@@ -32,6 +32,7 @@ from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from typing import Any, TextIO
 
+from .closed_types import Severity
 from .delivery import DeliveryStatus
 from .escalation import redact_command_text, scrub_for_output
 from .fuzzer import FuzzResult, ResultCategory
@@ -41,6 +42,41 @@ from .payloads import PAYLOAD_SET_VERSION
 # Twyman's law (mcp-guard#65): a perfect pass rate is the surprising result
 # that must trigger an instrumentation audit before the verdict is accepted.
 SURPRISING_SAFE_RATE = 1.0
+
+# Table truncation (rat #136): the human-readable table caps rendered
+# findings, but the cap must never hide a critical or high finding behind
+# lower-severity noise that happened to fuzz first. Findings render in
+# severity order (stable within a severity, so fuzz order survives as the
+# tiebreak), every critical/high finding renders in full even past the
+# cap, and only medium-and-below findings are truncated.
+_TABLE_FINDING_LIMIT = 20
+_SEVERITY_RANK: dict[Severity, int] = {
+    Severity.CRITICAL: 0,
+    Severity.HIGH: 1,
+    Severity.MEDIUM: 2,
+    Severity.LOW: 3,
+    Severity.INFO: 4,
+}
+_ALWAYS_RENDERED_SEVERITIES: frozenset[Severity] = frozenset({Severity.CRITICAL, Severity.HIGH})
+
+
+def _table_findings(findings: list[FuzzResult]) -> tuple[list[FuzzResult], int]:
+    """Findings the table renders, plus how many it truncates (rat #136).
+
+    Sorted by severity rank; the sort is stable, so equal severities keep
+    fuzz order. The always-rendered partition is explicit, not a slice
+    that relies on critical/high occupying the top contiguous ranks:
+    every critical/high finding renders, and medium-and-below findings
+    fill only the slots the limit leaves. The truncated count is derived
+    from the rendered list, never from the limit alone, so it stays exact
+    when the always-rendered set exceeds the limit.
+    """
+    ordered = sorted(findings, key=lambda r: _SEVERITY_RANK[r.severity])
+    always = [r for r in ordered if r.severity in _ALWAYS_RENDERED_SEVERITIES]
+    rest = [r for r in ordered if r.severity not in _ALWAYS_RENDERED_SEVERITIES]
+    slots = max(0, _TABLE_FINDING_LIMIT - len(always))
+    rendered = always + rest[:slots]
+    return rendered, len(rest) - min(slots, len(rest))
 
 
 @dataclass(frozen=True)
@@ -463,17 +499,17 @@ class FuzzReport:
                 out.write(f"         payload: {str(r.payload_value)[:60]}\n")
                 out.write(f"         {r.detail}\n\n")
 
+        rendered_findings, remaining = _table_findings(findings)
         if findings:
             out.write(f"  {'FINDINGS':^68}\n")
             out.write(f"  {'-' * 68}\n")
-            for r in findings[:20]:
+            for r in rendered_findings:
                 out.write(f"  [{r.severity.upper()}] {r.tool_name} :: {r.rule_id}\n")
                 out.write(f"         payload: {str(r.payload_value)[:60]}\n")
                 if r.response_preview:
                     out.write(f"         response: {r.response_preview[:60]}\n")
                 out.write("")
 
-        remaining = len(findings) - 20
         if remaining > 0:
             out.write(f"  ... and {remaining} more findings\n")
 
