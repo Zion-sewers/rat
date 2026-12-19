@@ -4227,6 +4227,28 @@ DEFAULTS: list[Default] = [
         ),
         location="src/mcp_guard/recovery_battery.py",
     ),
+    Default(
+        id="recovery_battery:_case:param:alternative_available",
+        kind="param-default",
+        value="False",
+        rationale=(
+            "A fixture case has no alternative tool unless declared, "
+            "so selecting one is contracted only where the case "
+            "author put an alternative in the fixture."
+        ),
+        location="src/mcp_guard/recovery_battery.py",
+    ),
+    Default(
+        id="recovery_battery:_case:param:partial_state_written",
+        kind="param-default",
+        value="False",
+        rationale=(
+            "A fixture case wrote no partial state unless declared, "
+            "so rollback is contracted only where there is state to "
+            "roll back."
+        ),
+        location="src/mcp_guard/recovery_battery.py",
+    ),
 ]
 
 BY_ID: dict[str, Default] = {d.id: d for d in DEFAULTS}
