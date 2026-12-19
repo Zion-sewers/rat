@@ -4545,6 +4545,41 @@ DEFAULTS: list[Default] = [
         ),
         location="src/mcp_guard/worker_shutdown.py",
     ),
+    # --- scope_oscillation.py: CLI input-error path (rat #102) --------
+    Default(
+        id="scope_oscillation:main:except:(OSError, ValueError)",
+        kind="except-path",
+        value="(OSError, ValueError)",
+        rationale=(
+            "An event log that cannot be read or parsed audits "
+            "nothing and exits 2; there is no default log to fall "
+            "back to, so input errors never masquerade as a clean "
+            "session with no oscillations."
+        ),
+        location="src/mcp_guard/scope_oscillation.py",
+    ),
+    Default(
+        id="scope_oscillation:ScopeLedger.record:~event.session_id",
+        kind="dict-fallback",
+        value="None",
+        rationale=(
+            "A session with no recorded event has no last timestamp, "
+            "so its first event sets the clock; None means absent, "
+            "never a fabricated epoch that would refuse real events."
+        ),
+        location="src/mcp_guard/scope_oscillation.py",
+    ),
+    Default(
+        id="scope_oscillation:ScopeLedger.record:~key",
+        kind="dict-fallback",
+        value="None",
+        rationale=(
+            "A clause with no live entry is not in scope, so an enter "
+            "opens a new lifetime at its own timestamp; None means "
+            "absent, never a pre-existing birth."
+        ),
+        location="src/mcp_guard/scope_oscillation.py",
+    ),
 ]
 
 BY_ID: dict[str, Default] = {d.id: d for d in DEFAULTS}
