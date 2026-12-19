@@ -8,11 +8,14 @@ block declared as an event.
 
 from __future__ import annotations
 
+import json
 import math
+from pathlib import Path
 
 import pytest
 
 from mcp_guard.reroute_audit import (
+    AuditReport,
     Expert,
     InputContract,
     RerouteMonitor,
@@ -20,10 +23,13 @@ from mcp_guard.reroute_audit import (
     RoutingPolicy,
     WorkItem,
     check_contract,
+    main,
+    parse_batch_record,
     parse_expert_record,
     parse_input_contract_record,
     parse_routing_policy_record,
     parse_work_item_record,
+    report_to_dict,
     route_batch,
 )
 
@@ -174,6 +180,8 @@ def test_cross_boundary_reroute_blocked_and_named() -> None:
     assert blocked.outcome is RouteOutcome.BLOCKED_TRUST_BOUNDARY
     assert blocked.target_expert is None
     assert "docs" in blocked.detail
+    assert "travel" in blocked.detail
+    assert "fallback" in blocked.detail
     loads = {load.name: load for load in report.expert_loads}
     assert loads["fallback"].assigned == 0
 
@@ -190,7 +198,8 @@ def test_cross_boundary_fallback_listed_first_is_skipped() -> None:
     assert report.blocked_count == 0
 
 
-def test_primary_outside_boundary_blocks() -> None:
+def test_primary_outside_boundary_reroutes_local_or_blocks() -> None:
+    """A foreign primary never serves; a legal local route still wins."""
     policy = RoutingPolicy(
         primary=Expert(name="primary", boundary="travel", capacity=10),
         fallbacks=(_fallback(10),),
@@ -199,10 +208,22 @@ def test_primary_outside_boundary_blocks() -> None:
         saturation_min_samples=1,
     )
     report = route_batch((_item("a"),), policy)
-    assert report.blocked_count == 1
+    assert report.rerouted_count == 1
     assert report.primary_count == 0
-    assert report.rerouted_count == 0
-    assert "docs" in report.events[0].detail
+    assert report.blocked_count == 0
+    assert report.events[0].target_expert == "fallback"
+    starved = RoutingPolicy(
+        primary=Expert(name="primary", boundary="travel", capacity=10),
+        fallbacks=(_fallback(0),),
+        contract=CONTRACT,
+        saturation_threshold=0.5,
+        saturation_min_samples=1,
+    )
+    blocked = route_batch((_item("a"),), starved)
+    assert blocked.blocked_count == 1
+    assert "docs" in blocked.events[0].detail
+    assert "travel" in blocked.events[0].detail
+    assert "primary" in blocked.events[0].detail
 
 
 def test_no_fallbacks_drop_declared() -> None:
@@ -264,7 +285,7 @@ def test_duplicate_item_ids_rejected() -> None:
 
 
 def test_monitor_fires_on_aggregate_spike() -> None:
-    monitor = RerouteMonitor(saturation_threshold=0.5, saturation_min_samples=4)
+    monitor = RerouteMonitor(saturation_threshold=0.5, saturation_min_samples=4, window_reports=10)
     small = route_batch((_item("a"), _item("b")), _policy(0, (_fallback(10),)))
     assert not small.saturation_signal
     assert monitor.observe(small) is False
@@ -279,13 +300,15 @@ def test_monitor_fires_on_aggregate_spike() -> None:
 
 def test_monitor_rejects_bad_gate() -> None:
     with pytest.raises(ValueError):
-        RerouteMonitor(saturation_threshold=math.nan, saturation_min_samples=1)
+        RerouteMonitor(saturation_threshold=math.nan, saturation_min_samples=1, window_reports=2)
     with pytest.raises(ValueError):
-        RerouteMonitor(saturation_threshold=0.0, saturation_min_samples=1)
+        RerouteMonitor(saturation_threshold=0.0, saturation_min_samples=1, window_reports=2)
     with pytest.raises(ValueError):
-        RerouteMonitor(saturation_threshold=0.5, saturation_min_samples=0)
+        RerouteMonitor(saturation_threshold=0.5, saturation_min_samples=0, window_reports=2)
     with pytest.raises(ValueError):
-        RerouteMonitor(saturation_threshold=True, saturation_min_samples=1)
+        RerouteMonitor(saturation_threshold=True, saturation_min_samples=1, window_reports=2)
+    with pytest.raises(ValueError):
+        RerouteMonitor(saturation_threshold=0.5, saturation_min_samples=1, window_reports=0)
 
 
 @pytest.mark.parametrize("threshold", [0.0, -0.1, 1.01, math.nan, math.inf, True, "0.5"])
@@ -428,3 +451,182 @@ def test_parse_policy_fails_closed() -> None:
         )
     with pytest.raises(ValueError):
         parse_expert_record({"name": "e", "boundary": "docs", "capacity": 1, "x": 2})
+
+
+def test_loss_rate_separates_absorbed_from_lost() -> None:
+    items = tuple(_item(f"i{n}") for n in range(4))
+    absorbed = route_batch(items, _policy(1, (_fallback(10),)))
+    assert absorbed.pressure_rate == 0.75
+    assert absorbed.loss_rate == 0.0
+    assert absorbed.saturated_experts == ("primary",)
+    lost = route_batch(items, _policy(1, (_fallback(1),)))
+    assert lost.dropped_count == 2
+    assert lost.loss_rate == 0.5
+    assert set(lost.saturated_experts) == {"primary", "fallback"}
+
+
+def test_monitor_window_clears_after_calm() -> None:
+    """A spike fires on recent reports and clears as calm replaces it."""
+    monitor = RerouteMonitor(saturation_threshold=0.5, saturation_min_samples=2, window_reports=2)
+    pressured = route_batch((_item("a"), _item("b")), _policy(0, (_fallback(10),)))
+    calm = route_batch((_item("a"), _item("b")), _policy(10, (_fallback(10),)))
+    assert monitor.observe(pressured) is True
+    assert monitor.observe(calm) is True
+    assert monitor.observe(calm) is False
+    assert monitor.pressure_total == 0
+    assert monitor.loss_total == 0
+    assert monitor.rerouted_total == 0
+
+
+def test_pressure_sweep_battery() -> None:
+    """Chaos battery: sweep capacity and payload size, invariants hold.
+
+    For every primary capacity and payload length, invalid items
+    keep identical violations, no item is ever assigned across its
+    boundary, counts reconcile, and drops or blocks are declared.
+    """
+    for primary_capacity in range(6):
+        for payload_len in (0, 5, 20, 21, 200):
+            items = tuple(
+                WorkItem(
+                    item_id=f"i{n}",
+                    boundary="docs",
+                    payload="x" * payload_len,
+                    fields=("title", "body") if n % 2 == 0 else ("title",),
+                    format="markdown",
+                )
+                for n in range(6)
+            )
+            fallbacks = (
+                _fallback(10, boundary="travel", name="foreign"),
+                _fallback(2, boundary="docs", name="local"),
+            )
+            report = route_batch(items, _policy(primary_capacity, fallbacks))
+            assert report.total == len(report.events) == 6
+            loads = {load.name: load for load in report.expert_loads}
+            assert loads["foreign"].assigned == 0
+            for event in report.events:
+                assert event.target_expert != "foreign"
+                if event.outcome is RouteOutcome.REJECTED_CONTRACT:
+                    item = items[int(event.item_id[1:])]
+                    assert event.violations == check_contract(item, CONTRACT)
+            counted = (
+                report.primary_count
+                + report.rerouted_count
+                + report.dropped_count
+                + report.blocked_count
+                + report.rejected_count
+            )
+            assert counted == report.total
+
+
+def test_report_integrity_validation() -> None:
+    report = route_batch((_item("a"),), _policy(1, ()))
+    with pytest.raises(ValueError, match="reconcile|match"):
+        AuditReport(
+            total=report.total,
+            primary_count=0,
+            rerouted_count=1,
+            dropped_count=0,
+            blocked_count=0,
+            rejected_count=0,
+            pressure_rate=1.0,
+            loss_rate=0.0,
+            saturation_signal=False,
+            saturated_experts=(),
+            events=report.events,
+            expert_loads=report.expert_loads,
+        )
+    with pytest.raises(ValueError, match="pressure_rate"):
+        AuditReport(
+            total=report.total,
+            primary_count=1,
+            rerouted_count=0,
+            dropped_count=0,
+            blocked_count=0,
+            rejected_count=0,
+            pressure_rate=0.5,
+            loss_rate=0.0,
+            saturation_signal=False,
+            saturated_experts=(),
+            events=report.events,
+            expert_loads=report.expert_loads,
+        )
+
+
+def _batch_record(primary_capacity: int) -> dict[str, object]:
+    return {
+        "policy": {
+            "primary": {"name": "primary", "boundary": "docs", "capacity": primary_capacity},
+            "fallbacks": [{"name": "fallback", "boundary": "docs", "capacity": 1}],
+            "contract": {
+                "required_fields": ["title", "body"],
+                "max_payload_chars": 20,
+                "allowed_formats": ["markdown"],
+            },
+            "saturation_threshold": 0.5,
+            "saturation_min_samples": 2,
+        },
+        "items": [
+            {
+                "item_id": "a",
+                "boundary": "docs",
+                "payload": "short",
+                "fields": ["title", "body"],
+                "format": "markdown",
+            },
+            {
+                "item_id": "b",
+                "boundary": "docs",
+                "payload": "short",
+                "fields": ["title", "body"],
+                "format": "markdown",
+            },
+        ],
+    }
+
+
+def test_cli_clean_pressured_and_input_error(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    clean = tmp_path / "clean.json"
+    clean.write_text(json.dumps(_batch_record(10)), encoding="utf-8")
+    assert main([str(clean)]) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["primary_count"] == 2
+    assert out["saturation_signal"] is False
+
+    pressured = tmp_path / "pressured.json"
+    pressured.write_text(json.dumps(_batch_record(0)), encoding="utf-8")
+    assert main([str(pressured)]) == 1
+    out = json.loads(capsys.readouterr().out)
+    assert out["rerouted_count"] == 1
+    assert out["dropped_count"] == 1
+    assert out["events"][1]["outcome"] == "dropped"
+
+    broken = tmp_path / "broken.json"
+    broken.write_text("{not json", encoding="utf-8")
+    assert main([str(broken)]) == 2
+    assert main([]) == 2
+    assert main([str(tmp_path / "missing.json")]) == 2
+
+
+def test_report_to_dict_round_trip_shape() -> None:
+    policy, items = parse_batch_record(_batch_record(0))
+    report = route_batch(items, policy)
+    data = report_to_dict(report)
+    assert json.loads(json.dumps(data))["loss_rate"] == 0.5
+    events = data["events"]
+    assert isinstance(events, list)
+    assert events[0]["outcome"] == "rerouted"
+
+
+def test_shipped_example_batch() -> None:
+    example = Path(__file__).resolve().parent.parent / "docs" / "examples" / "reroute-batch.json"
+    policy, items = parse_batch_record(json.loads(example.read_text(encoding="utf-8")))
+    report = route_batch(items, policy)
+    assert report.primary_count == 1
+    assert report.rerouted_count == 2
+    assert report.blocked_count == 1
+    assert report.saturation_signal
+    assert main([str(example)]) == 1
