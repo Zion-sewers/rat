@@ -637,7 +637,7 @@ def test_sarif_error_probes_use_probe_error_rule() -> None:
     probe_errors = [r for r in sarif_results if r["ruleId"] == "probe-error"]
     assert len(probe_errors) == 1
     assert "Unexpected exception: boom" in probe_errors[0]["message"]["text"]
-    findings = [r for r in sarif_results if r["ruleId"] == "r"]
+    findings = [r for r in sarif_results if r["ruleId"] == "shell-injection"]
     assert len(findings) == 1
     props = data["runs"][0]["properties"]
     assert props["mcp-guard.errors"] == "1"
