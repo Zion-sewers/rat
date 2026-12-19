@@ -354,7 +354,11 @@ def _ends_with_auth_scheme(value: str) -> bool:
     )
 
 
-def _redact_token_text(token: str, _depth: int = 0) -> str:
+def _redact_token_text(token: str) -> str:
+    return _redact_token_text_at_depth(token, 0)
+
+
+def _redact_token_text_at_depth(token: str, _depth: int) -> str:
     """Redact secret material inside one argument token.
 
     Covers env-style assignments (``API_KEY=<value>``), sensitive header
@@ -372,7 +376,7 @@ def _redact_token_text(token: str, _depth: int = 0) -> str:
         # than recursing on adversarial nesting.
         if _depth >= 8:
             return f"{assignment.group(1)}={REDACTED}"
-        inner = _redact_token_text(assignment.group(2), _depth + 1)
+        inner = _redact_token_text_at_depth(assignment.group(2), _depth + 1)
         return f"{assignment.group(1)}={inner}"
     header = _HEADER_LINE.match(token)
     if header and _name_is_secret(header.group(1)):
