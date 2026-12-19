@@ -294,7 +294,7 @@ _HEADER_LINE = re.compile(r"^([A-Za-z][A-Za-z0-9-]*):\s*(.*)$", re.DOTALL)
 # URL query/fragment parameter: ?api_key=<value>&...
 _QUERY_PARAM = re.compile(r"([?&#;])([A-Za-z][A-Za-z0-9_-]*)=([^&#;\s]+)")
 # JSON config blob member: {"api_key": "<value>"}
-_JSON_MEMBER = re.compile(r"(["'])([A-Za-z][A-Za-z0-9_-]*)\1(\s*:\s*)(["'])[^"']*\4")
+_JSON_MEMBER = re.compile(r"""(["'])([A-Za-z][A-Za-z0-9_-]*)\1(\s*:\s*)(["'])[^"']*\4""")
 
 
 def _redact_query_param(match: re.Match[str]) -> str:
