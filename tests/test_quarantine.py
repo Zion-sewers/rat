@@ -313,3 +313,152 @@ class TestQuarantineAdversarial:
         assert report.quarantined_count == 0
         assert report.green_total == len(scenarios)
         assert report.is_green is True
+
+
+class TestQuarantineWiring:
+    """Real consumer wiring: tracker adapter, persistence, CLI main."""
+
+    def test_github_tracker_resolves_open_closed_unknown(self) -> None:
+        from mcp_guard.quarantine import GitHubTracker
+
+        seen: list[str] = []
+
+        def fetch(url: str) -> dict[str, object]:
+            seen.append(url)
+            return {"state": "closed"}
+
+        tracker = GitHubTracker(fetch)
+        assert tracker("Zion-sewers/rat#105") is BugState.CLOSED
+        assert seen == ["https://api.github.com/repos/Zion-sewers/rat/issues/105"]
+        assert GitHubTracker(lambda url: {"state": "open"})("o/r#1") is BugState.OPEN
+        assert GitHubTracker(lambda url: {"state": "weird"})("o/r#1") is BugState.UNKNOWN
+        assert GitHubTracker(lambda url: {})("o/r#1") is BugState.UNKNOWN
+
+    def test_github_tracker_failures_are_unknown_never_lift(self) -> None:
+        from mcp_guard.quarantine import GitHubTracker
+
+        def boom(url: str) -> dict[str, object]:
+            raise OSError("network down")
+
+        assert GitHubTracker(boom)("o/r#1") is BugState.UNKNOWN
+        assert GitHubTracker(boom)("not-a-bug-ref") is BugState.UNKNOWN
+        assert GitHubTracker(boom)("o/r#abc") is BugState.UNKNOWN
+
+    def test_tracker_memoized_per_bug_ref_and_raising_is_unknown(self) -> None:
+        calls: list[str] = []
+
+        def tracker(bug_ref: str) -> BugState:
+            calls.append(bug_ref)
+            raise RuntimeError("tracker exploded")
+
+        report = run_suite(
+            {"a": lambda: True, "b": lambda: True, "active": lambda: True},
+            (_record(check_id="a"), _record(check_id="b")),
+            tracker,
+            {},
+        )
+        assert calls == ["Zion-sewers/rat#999"]
+        assert report.tracker_unknown_count == 2
+        assert report.is_green is False
+
+    def test_all_quarantined_suite_never_reads_green(self) -> None:
+        report = run_suite(
+            {"guard-check": lambda: True},
+            (_record(),),
+            _tracker(BugState.OPEN),
+            {},
+        )
+        assert report.green_total == 0
+        assert report.is_green is False
+
+    def test_flake_key_optional_at_load_defaults_false(self) -> None:
+        data = _record().to_record()
+        del data["flake"]
+        assert parse_quarantine_record(data).flake is False
+
+    def test_padded_check_id_and_non_callable_rejected(self) -> None:
+        with pytest.raises(ValueError, match="must not carry padding"):
+            run_suite({" a": lambda: True}, (), _tracker(BugState.OPEN), {})
+        with pytest.raises(ValueError, match="must be callable"):
+            run_suite({"a": True}, (), _tracker(BugState.OPEN), {})  # type: ignore[dict-item]
+
+    def test_streak_persistence_round_trip(self, tmp_path) -> None:  # type: ignore[no-untyped-def]
+        from mcp_guard.quarantine import load_streaks, save_streaks
+
+        path = tmp_path / "streaks.json"
+        assert load_streaks(path) == {}
+        save_streaks(path, {"guard-check": 2})
+        assert load_streaks(path) == {"guard-check": 2}
+        path.write_text('{"guard-check": -1}', encoding="utf-8")
+        with pytest.raises(ValueError, match="non-negative"):
+            load_streaks(path)
+
+    def test_main_runs_chaos_battery_and_persists_streaks(self, tmp_path, capsys) -> None:  # type: ignore[no-untyped-def]
+        import json
+
+        from mcp_guard.quarantine import main
+
+        target = build_default_scenarios()[0].scenario_id
+        records = tmp_path / "quarantine.json"
+        records.write_text(
+            json.dumps([_record(check_id=target, threshold=1).to_record()]),
+            encoding="utf-8",
+        )
+        streaks = tmp_path / "streaks.json"
+        # Offline tracker: unverified suppression, not green, exit 1,
+        # but the run executes and streaks persist.
+        code = main(
+            [
+                "--records",
+                str(records),
+                "--streaks",
+                str(streaks),
+                "--tracker",
+                "none",
+            ]
+        )
+        assert code == 1
+        report = json.loads(capsys.readouterr().out)
+        assert report["quarantined"] == 1
+        assert report["tracker_unknown"] == 1
+        assert json.loads(streaks.read_text(encoding="utf-8")) == {target: 1}
+
+    def test_main_empty_records_is_green(self, tmp_path, capsys) -> None:  # type: ignore[no-untyped-def]
+        import json
+
+        from mcp_guard.quarantine import main
+
+        records = tmp_path / "quarantine.json"
+        records.write_text("[]", encoding="utf-8")
+        code = main(
+            [
+                "--records",
+                str(records),
+                "--streaks",
+                str(tmp_path / "streaks.json"),
+                "--tracker",
+                "none",
+            ]
+        )
+        assert code == 0
+        report = json.loads(capsys.readouterr().out)
+        assert report["is_green"] is True
+        assert report["quarantined"] == 0
+
+    def test_main_input_errors_exit_2(self, tmp_path) -> None:  # type: ignore[no-untyped-def]
+        from mcp_guard.quarantine import main
+
+        assert main([]) == 2
+        assert (
+            main(
+                [
+                    "--records",
+                    str(tmp_path / "missing.json"),
+                    "--streaks",
+                    str(tmp_path / "s.json"),
+                    "--tracker",
+                    "none",
+                ]
+            )
+            == 2
+        )
