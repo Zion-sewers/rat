@@ -686,15 +686,19 @@ def _run_fuzz(args: argparse.Namespace) -> None:
             logger.info("Found %d tools. Generating payloads...", len(tools))
             all_results = []
             engine = FuzzEngine(transport=transport, delay_ms=args.delay_ms)
+            tools_fuzzed = 0
             for tool in tools:
+                if engine.transport_failure is not None:
+                    break
                 name = tool.get("name", "unknown")
                 logger.info("Fuzzing: %s...", name)
+                tools_fuzzed += 1
                 results = engine.fuzz_tool(tool)
                 all_results.extend(results)
 
             report = FuzzReport(
                 server_command=" ".join(cmd),
-                tools_fuzzed=len(tools),
+                tools_fuzzed=tools_fuzzed,
                 total_payloads=len(all_results),
                 results=all_results,
                 allow_empty_error_responses=args.allow_empty_error_responses,
@@ -709,9 +713,26 @@ def _run_fuzz(args: argparse.Namespace) -> None:
                 report.to_table()
 
             crashes = len(report.crashes)
+            if engine.transport_failure is not None and crashes:
+                logger.warning(
+                    "Campaign halted early: %s. Remaining payloads were not fired.",
+                    engine.transport_failure,
+                )
             if crashes:
                 logger.warning("VERDICT: VULNERABLE — %d crashes detected", crashes)
                 sys.exit(2)
+            elif engine.transport_failure is not None:
+                # Harness failure, not a server crash (rat#132): the
+                # transport died mid-campaign (for example one slow
+                # response hit the timeout and the process was stopped),
+                # so the run is inconclusive. Exit 1, distinct from the
+                # exit 2 a genuine crash earns.
+                logger.warning(
+                    "VERDICT: INCONCLUSIVE — harness failure: %s. "
+                    "Campaign halted, remaining payloads not fired.",
+                    engine.transport_failure,
+                )
+                sys.exit(1)
             elif report.verdict == "INCONCLUSIVE":
                 # Twyman's law (mcp-guard#65): an inconclusive run is not a
                 # clean run. Exit 1, same as any other error: CI must fail

@@ -219,6 +219,18 @@ DEFAULTS: list[Default] = [
         location="src/mcp_guard/fuzzer.py",
     ),
     Default(
+        id="fuzzer:FuzzEngine._fire_payload:except:TimeoutError",
+        kind="except-path",
+        value="TimeoutError",
+        rationale=(
+            "A response timeout is a harness failure, not a server crash "
+            "(rat#132): the transport stops the server process, so the probe "
+            "is ERROR, the campaign halts, and remaining payloads are never "
+            "scored against the dead transport."
+        ),
+        location="src/mcp_guard/fuzzer.py",
+    ),
+    Default(
         id="fuzzer:FuzzEngine._fire_payload:except:ConnectionError",
         kind="except-path",
         value="ConnectionError",
