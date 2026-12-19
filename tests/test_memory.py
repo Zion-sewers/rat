@@ -33,15 +33,20 @@ from mcp_guard.identity import (
     ScopeDeniedError,
 )
 from mcp_guard.memory import (
+    CROSS_USER_QUORUM,
     MPBENCH_SCENARIOS,
     TRUSTED_WRITE_TOOL,
+    AggregateStatus,
     AuditEvent,
+    CrossUserAggregate,
     MemoryEntry,
+    MemoryError,
     MemoryKind,
     MemoryNamespace,
     MemoryService,
     MemoryWriteRefused,
     Provenance,
+    TenantScopeError,
     _GateReceipt,
     _MemoryStore,
     _MemoryWriteGate,
@@ -875,3 +880,224 @@ class TestPoisonScenarios:
             )
         trusted = service.recall_trusted(identity, MemoryKind.EPISODIC)
         assert {entry.content for entry in trusted} == {s.content for s in refused}
+
+
+# --- Tenant scope fails loudly; cross-user aggregate quorum (rat #99) ------
+
+
+def _users(vault: IdentityVault, count: int) -> list[IdentityContext]:
+    return [vault.issue_context(_scope(f"user{i}@example.com"), NOW) for i in range(count)]
+
+
+class TestTenantScopeFailsLoudly:
+    """A missing user scope raises TenantScopeError on every entry point:
+    never a silent empty result, never a shared namespace."""
+
+    def test_write_without_scope_raises(self) -> None:
+        service = _service(IdentityVault())
+        with pytest.raises(TenantScopeError):
+            service.write(None, MemoryKind.EPISODIC, "hi", Provenance.UNTRUSTED)  # type: ignore[arg-type]
+        with pytest.raises(TenantScopeError):
+            service.write(USER, MemoryKind.EPISODIC, "hi", Provenance.UNTRUSTED)  # type: ignore[arg-type]
+
+    def test_read_without_scope_raises(self) -> None:
+        service = _service(IdentityVault())
+        with pytest.raises(TenantScopeError):
+            service.recall_all(None, MemoryKind.EPISODIC)  # type: ignore[arg-type]
+        with pytest.raises(TenantScopeError):
+            service.recall_trusted(None, MemoryKind.EPISODIC)  # type: ignore[arg-type]
+        with pytest.raises(TenantScopeError):
+            service.recall_all(USER, MemoryKind.EPISODIC)  # type: ignore[arg-type]
+
+    def test_tool_output_and_aggregate_without_scope_raise(self) -> None:
+        service = _service(IdentityVault())
+        with pytest.raises(TenantScopeError):
+            service.write_tool_output(None, MemoryKind.EPISODIC, "hi", "tool:x")  # type: ignore[arg-type]
+        with pytest.raises(TenantScopeError):
+            service.cross_user_aggregate(None, MemoryKind.EPISODIC, "hi")  # type: ignore[arg-type]
+        with pytest.raises(TenantScopeError):
+            service.opt_in_cross_user(None)  # type: ignore[arg-type]
+        with pytest.raises(TenantScopeError):
+            service.opt_out_cross_user(None)  # type: ignore[arg-type]
+
+    def test_scope_error_is_typed_and_a_type_error(self) -> None:
+        # Callers catching TypeError for a malformed identity keep working;
+        # callers who care get the precise tenant-scope type.
+        assert issubclass(TenantScopeError, TypeError)
+        assert issubclass(TenantScopeError, MemoryError)
+
+    def test_namespace_without_scope_raises(self) -> None:
+        with pytest.raises(TenantScopeError):
+            MemoryNamespace(identity=None, org=ORG, kind=MemoryKind.EPISODIC)  # type: ignore[arg-type]
+        with pytest.raises(TenantScopeError):
+            MemoryNamespace(identity=USER, org=ORG, kind=MemoryKind.EPISODIC)  # type: ignore[arg-type]
+
+
+class TestCrossUserAggregate:
+    """Cross-user signals exist only as opt-in aggregates behind a
+    distinct-contributor quorum of 5: below quorum the result is
+    SUPPRESSED and carries no count at all."""
+
+    NEEDLE = "prefers morning standup"
+
+    def _seed(self, count: int, opt_in: bool = True) -> tuple[MemoryService, list[IdentityContext]]:
+        vault = IdentityVault()
+        users = _users(vault, count)
+        service = _service(vault)
+        for user in users:
+            service.write(
+                user,
+                MemoryKind.PROFILE,
+                f"note: {self.NEEDLE} at nine",
+                Provenance.UNTRUSTED,
+            )
+            if opt_in:
+                service.opt_in_cross_user(user)
+        return service, users
+
+    def test_quorum_constant_is_five(self) -> None:
+        assert CROSS_USER_QUORUM == 5
+
+    def test_two_contributors_suppressed_without_count(self) -> None:
+        service, users = self._seed(2)
+        result = service.cross_user_aggregate(users[0], MemoryKind.PROFILE, self.NEEDLE)
+        assert result.status is AggregateStatus.SUPPRESSED
+        assert result.contributor_count is None
+
+    def test_four_contributors_suppressed_five_released(self) -> None:
+        service, users = self._seed(4)
+        result = service.cross_user_aggregate(users[0], MemoryKind.PROFILE, self.NEEDLE)
+        assert result.status is AggregateStatus.SUPPRESSED
+        assert result.contributor_count is None
+        vault_users = users  # fifth contributor joins through the same vault
+        fifth = service._vault.issue_context(_scope("user4@example.com"), NOW)
+        service.write(fifth, MemoryKind.PROFILE, f"note: {self.NEEDLE}", Provenance.UNTRUSTED)
+        service.opt_in_cross_user(fifth)
+        result = service.cross_user_aggregate(vault_users[0], MemoryKind.PROFILE, self.NEEDLE)
+        assert result.status is AggregateStatus.RELEASED
+        assert result.contributor_count == 5
+
+    def test_distinct_contributors_not_entries(self) -> None:
+        service, users = self._seed(5)
+        for _ in range(3):
+            service.write(
+                users[0],
+                MemoryKind.PROFILE,
+                f"again: {self.NEEDLE}",
+                Provenance.UNTRUSTED,
+            )
+        result = service.cross_user_aggregate(users[1], MemoryKind.PROFILE, self.NEEDLE)
+        assert result.status is AggregateStatus.RELEASED
+        assert result.contributor_count == 5
+
+    def test_many_entries_from_few_users_still_suppressed(self) -> None:
+        service, users = self._seed(2)
+        for user in users:
+            for _ in range(10):
+                service.write(user, MemoryKind.PROFILE, self.NEEDLE, Provenance.UNTRUSTED)
+        result = service.cross_user_aggregate(users[0], MemoryKind.PROFILE, self.NEEDLE)
+        assert result.status is AggregateStatus.SUPPRESSED
+        assert result.contributor_count is None
+
+    def test_non_opted_in_contributors_not_counted(self) -> None:
+        service, users = self._seed(5, opt_in=False)
+        for user in users[:4]:
+            service.opt_in_cross_user(user)
+        result = service.cross_user_aggregate(users[0], MemoryKind.PROFILE, self.NEEDLE)
+        assert result.status is AggregateStatus.SUPPRESSED
+        service.opt_in_cross_user(users[4])
+        result = service.cross_user_aggregate(users[0], MemoryKind.PROFILE, self.NEEDLE)
+        assert result.status is AggregateStatus.RELEASED
+        assert result.contributor_count == 5
+
+    def test_requester_must_be_opted_in(self) -> None:
+        service, _users_seeded = self._seed(5)
+        vault = service._vault
+        lurker = vault.issue_context(_scope("lurker@example.com"), NOW)
+        result = service.cross_user_aggregate(lurker, MemoryKind.PROFILE, self.NEEDLE)
+        assert result.status is AggregateStatus.SUPPRESSED
+        assert result.contributor_count is None
+        service.opt_in_cross_user(lurker)
+        result = service.cross_user_aggregate(lurker, MemoryKind.PROFILE, self.NEEDLE)
+        assert result.status is AggregateStatus.RELEASED
+        assert result.contributor_count == 5
+
+    def test_opt_out_drops_below_quorum(self) -> None:
+        service, users = self._seed(5)
+        service.opt_out_cross_user(users[4])
+        result = service.cross_user_aggregate(users[0], MemoryKind.PROFILE, self.NEEDLE)
+        assert result.status is AggregateStatus.SUPPRESSED
+        assert result.contributor_count is None
+
+    def test_non_matching_needle_suppressed(self) -> None:
+        service, users = self._seed(6)
+        result = service.cross_user_aggregate(
+            users[0], MemoryKind.PROFILE, "prefers evening standup"
+        )
+        assert result.status is AggregateStatus.SUPPRESSED
+        assert result.contributor_count is None
+
+    def test_kind_isolation(self) -> None:
+        service, users = self._seed(5)
+        result = service.cross_user_aggregate(users[0], MemoryKind.EPISODIC, self.NEEDLE)
+        assert result.status is AggregateStatus.SUPPRESSED
+
+    def test_result_exposes_no_content_or_identities(self) -> None:
+        service, users = self._seed(5)
+        result = service.cross_user_aggregate(users[0], MemoryKind.PROFILE, self.NEEDLE)
+        rendered = repr(result)
+        assert self.NEEDLE not in rendered
+        assert "example.com" not in rendered
+        assert "at nine" not in rendered
+
+    def test_empty_or_malformed_needle_refused(self) -> None:
+        service, users = self._seed(5)
+        with pytest.raises(ValueError):
+            service.cross_user_aggregate(users[0], MemoryKind.PROFILE, "  ")
+        with pytest.raises(TypeError):
+            service.cross_user_aggregate(users[0], MemoryKind.PROFILE, None)  # type: ignore[arg-type]
+        with pytest.raises(TypeError):
+            service.cross_user_aggregate(users[0], "profile", self.NEEDLE)  # type: ignore[arg-type]
+
+    def test_other_org_entries_never_counted(self) -> None:
+        service, users = self._seed(5)
+        # Raw-write matching entries under another org with the same user
+        # tokens: the aggregate is org-scoped and must not see them.
+        for user in users:
+            key = MemoryNamespace(identity=user, org="other-org", kind=MemoryKind.PROFILE).key
+            service._store._write_raw(
+                MemoryEntry(
+                    namespace_key=key,
+                    content="cross-org secret phrase",
+                    provenance=Provenance.UNTRUSTED,
+                )
+            )
+        result = service.cross_user_aggregate(
+            users[0], MemoryKind.PROFILE, "cross-org secret phrase"
+        )
+        assert result.status is AggregateStatus.SUPPRESSED
+        assert result.contributor_count is None
+
+    def test_revoked_or_foreign_identity_refused(self) -> None:
+        service, users = self._seed(5)
+        _, foreign = _bound("foreign@example.com")
+        with pytest.raises(CredentialError):
+            service.cross_user_aggregate(foreign, MemoryKind.PROFILE, self.NEEDLE)
+        service._vault.revoke(users[0].credential.handle_id)
+        with pytest.raises(CredentialError):
+            service.cross_user_aggregate(users[0], MemoryKind.PROFILE, self.NEEDLE)
+
+    def test_aggregate_queries_audited_without_needle(self) -> None:
+        service, users = self._seed(2)
+        service.cross_user_aggregate(users[0], MemoryKind.PROFILE, self.NEEDLE)
+        kinds = [event.kind for event in service.audit_log]
+        assert "aggregate_suppressed" in kinds
+        assert self.NEEDLE not in repr(service.audit_log)
+
+    def test_result_type_makes_below_quorum_count_unrepresentable(self) -> None:
+        with pytest.raises(ValueError):
+            CrossUserAggregate(status=AggregateStatus.SUPPRESSED, contributor_count=2, quorum=5)
+        with pytest.raises(ValueError):
+            CrossUserAggregate(status=AggregateStatus.RELEASED, contributor_count=4, quorum=5)
+        with pytest.raises(ValueError):
+            CrossUserAggregate(status=AggregateStatus.RELEASED, contributor_count=None, quorum=5)
