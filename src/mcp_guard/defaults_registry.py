@@ -4262,6 +4262,208 @@ DEFAULTS: list[Default] = [
         ),
         location="src/mcp_guard/reroute_audit.py",
     ),
+    # --- guard_absence.py (rat #91) --------------------------------------
+    Default(
+        id="guard_absence:WindowObservation.from_kind_counts:param:heartbeats_expected",
+        kind="param-default",
+        value="0",
+        rationale=(
+            "No heartbeat channel is declared unless the caller says so; "
+            "silence without a declared channel is indeterminate, never "
+            "clean. "
+        ),
+        location="src/mcp_guard/guard_absence.py",
+    ),
+    Default(
+        id="guard_absence:WindowObservation.from_kind_counts:param:heartbeats_received",
+        kind="param-default",
+        value="0",
+        rationale=(
+            "No heartbeats are credited unless recorded; liveness is proven "
+            "by the received-to-expected ratio, never assumed. "
+        ),
+        location="src/mcp_guard/guard_absence.py",
+    ),
+    Default(
+        id="guard_absence:WindowObservation.from_kind_counts:param:proceeded_unevaluated",
+        kind="param-default",
+        value="0",
+        rationale=(
+            "Absent attempts are counted as blocked unless the caller "
+            "records that they proceeded unevaluated; exposure is declared, "
+            "not inferred. "
+        ),
+        location="src/mcp_guard/guard_absence.py",
+    ),
+    Default(
+        id="guard_absence:WindowObservation.from_kind_counts:~AbsenceKind.CALLER_TIMEOUT",
+        kind="dict-fallback",
+        value="0",
+        rationale=(
+            "A kind missing from the counts map counts zero for that kind; "
+            "the exact-attribution invariant still forces the kinds to sum "
+            "to attempted minus evaluated. "
+        ),
+        location="src/mcp_guard/guard_absence.py",
+    ),
+    Default(
+        id="guard_absence:WindowObservation.from_kind_counts:~AbsenceKind.GUARD_SHED",
+        kind="dict-fallback",
+        value="0",
+        rationale=(
+            "A kind missing from the counts map counts zero for that kind; "
+            "the exact-attribution invariant still forces the kinds to sum "
+            "to attempted minus evaluated. "
+        ),
+        location="src/mcp_guard/guard_absence.py",
+    ),
+    Default(
+        id="guard_absence:WindowObservation.from_kind_counts:~AbsenceKind.TRANSPORT_FAILURE",
+        kind="dict-fallback",
+        value="0",
+        rationale=(
+            "A kind missing from the counts map counts zero for that kind; "
+            "the exact-attribution invariant still forces the kinds to sum "
+            "to attempted minus evaluated. "
+        ),
+        location="src/mcp_guard/guard_absence.py",
+    ),
+    Default(
+        id="guard_absence:WindowObservation.from_kind_counts:~AbsenceKind.UNKNOWN",
+        kind="dict-fallback",
+        value="0",
+        rationale=(
+            "Unclassifiable absence counts zero unless recorded under "
+            "UNKNOWN; the bucket exists so such failures are counted, not "
+            "dropped. "
+        ),
+        location="src/mcp_guard/guard_absence.py",
+    ),
+    Default(
+        id="guard_absence:_parse_enum:except:ValueError",
+        kind="except-path",
+        value="ValueError",
+        rationale=(
+            "An unknown absence-kind or window-state wire value is "
+            "re-raised as a ValueError naming only the valid values; the "
+            "rejected caller-supplied string is never echoed. "
+        ),
+        location="src/mcp_guard/guard_absence.py",
+    ),
+    Default(
+        id="guard_absence:_record_count:~key",
+        kind="dict-fallback",
+        value="default",
+        rationale=(
+            "An optional count key falls back to the caller-declared "
+            "default for that field and is still type-checked; required "
+            "counts use a separate fail-closed path with no fallback. "
+        ),
+        location="src/mcp_guard/guard_absence.py",
+    ),
+    Default(
+        id="guard_absence:parse_observation_record:absent_by_kind",
+        kind="dict-fallback",
+        value="{}",
+        rationale=(
+            "An observation record with no absent_by_kind attributes no "
+            "absence; construction then rejects it unless evaluated equals "
+            "attempted, so unattributed absence cannot pass silently. "
+        ),
+        location="src/mcp_guard/guard_absence.py",
+    ),
+    Default(
+        id="guard_absence:parse_observation_record:window_id",
+        kind="dict-fallback",
+        value="None",
+        rationale=(
+            "An absent window id fails closed at the boundary; absence "
+            "accounting is never recorded against a guessed window. "
+        ),
+        location="src/mcp_guard/guard_absence.py",
+    ),
+    Default(
+        id="guard_absence:parse_scenario_record:bypass_fraction",
+        kind="dict-fallback",
+        value="None",
+        rationale=(
+            "An absent bypass fraction fails closed; a chaos cell never "
+            "defaults to a bypass level its author did not declare. "
+        ),
+        location="src/mcp_guard/guard_absence.py",
+    ),
+    Default(
+        id="guard_absence:parse_scenario_record:expected_alert",
+        kind="dict-fallback",
+        value="None",
+        rationale=(
+            "An absent expected alert fails closed; the declared cell must "
+            "state its alert expectation explicitly. "
+        ),
+        location="src/mcp_guard/guard_absence.py",
+    ),
+    Default(
+        id="guard_absence:parse_scenario_record:expected_state",
+        kind="dict-fallback",
+        value="None",
+        rationale=(
+            "An absent expected state fails closed in enum parsing; the "
+            "scenario matrix has no default expected cell. "
+        ),
+        location="src/mcp_guard/guard_absence.py",
+    ),
+    Default(
+        id="guard_absence:parse_scenario_record:kind",
+        kind="dict-fallback",
+        value="None",
+        rationale=(
+            "An absent kind declares a silence cell; a bypass cell with "
+            "attempted above zero and no kind is rejected at construction. "
+        ),
+        location="src/mcp_guard/guard_absence.py",
+    ),
+    Default(
+        id="guard_absence:parse_scenario_record:scenario_id",
+        kind="dict-fallback",
+        value="None",
+        rationale=(
+            "An absent scenario id fails closed at the boundary; trace "
+            "results are never recorded against a guessed cell. "
+        ),
+        location="src/mcp_guard/guard_absence.py",
+    ),
+    Default(
+        id="guard_absence:summarize_windows:~assessment.state",
+        kind="dict-fallback",
+        value="0",
+        rationale=(
+            "State counting starts each unseen state at zero; the summary "
+            "reports only states that occurred, counted from the "
+            "assessments. "
+        ),
+        location="src/mcp_guard/guard_absence.py",
+    ),
+    Default(
+        id="guard_absence:summarize_windows:~event.kind",
+        kind="dict-fallback",
+        value="0",
+        rationale=(
+            "Kind counting starts each unseen absence kind at zero; the "
+            "summary kind breakdown is summed from the window events. "
+        ),
+        location="src/mcp_guard/guard_absence.py",
+    ),
+    Default(
+        id="guard_absence:WindowSummary.__post_init__:~event.kind",
+        kind="dict-fallback",
+        value="0",
+        rationale=(
+            "Event aggregation for the summary invariant starts each "
+            "unseen absence kind at zero, then must equal the declared "
+            "absent_by_kind breakdown exactly."
+        ),
+        location="src/mcp_guard/guard_absence.py",
+    ),
 ]
 
 BY_ID: dict[str, Default] = {d.id: d for d in DEFAULTS}
