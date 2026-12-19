@@ -286,3 +286,17 @@ def test_escalation_carries_no_rejection() -> None:
         make_problem("ESCALATION_REQUIRED", "Escalate", 403, "needs a second approval"),
     )
     assert escalated.rejection is None
+
+
+def test_candidate_check_is_strict_even_for_rule_naming_evidence() -> None:
+    # check_rejection trusts no candidate text: declared evidence
+    # present verbatim is a leak even when it names the rule. Only
+    # reject()'s known template gets the by-design exclusion.
+    check = check_rejection(
+        "Blocked under the untrusted tool policy (rule TRUST_DENIED): trust denied",
+        "TRUST_DENIED",
+        PolicyCategory.UNTRUSTED_TOOL,
+        ("trust denied",),
+    )
+    assert RejectionViolation.EVIDENCE_LEAK in check.violations
+    assert check.disposition is RejectionDisposition.NEVER_EMIT
