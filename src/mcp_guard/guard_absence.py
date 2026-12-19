@@ -118,6 +118,16 @@ def _require_count(value: int, label: str) -> int:
     return value
 
 
+def _require_rate(value: float | None, label: str) -> None:
+    """Rates are numbers or None. Bool is not a rate."""
+    if value is None:
+        return
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{label} must be a number or None")  # noqa: TRY004 - validation failures are ValueError by contract
+    if not math.isfinite(value):
+        raise ValueError(f"{label} must be finite")
+
+
 class AbsenceKind(str, Enum):
     """The guard-absent axis: ways traffic never gets evaluated.
 
@@ -368,6 +378,7 @@ class GuardAbsenceEvent:
             raise ValueError("kind must be an AbsenceKind")  # noqa: TRY004 - validation failures are ValueError by contract
         _require_count(self.absent_count, "absent_count")
         _require_count(self.attempted, "attempted")
+        _require_rate(self.kind_absent_rate, "kind_absent_rate")
         if self.absent_count == 0 or self.absent_count > self.attempted:
             raise ValueError("event absent_count must be in (0, attempted]")
         if not math.isclose(self.kind_absent_rate, self.absent_count / self.attempted):
@@ -421,6 +432,16 @@ class WindowAssessment:
             raise ValueError("healthy and partial-bypass states require evaluated traffic")
         if self.state is WindowState.PARTIAL_BYPASS and self.absent == 0:
             raise ValueError("partial bypass requires absent traffic")
+        if self.state is WindowState.HEALTHY and self.absent * 2 > self.attempted:
+            # AbsencePolicy caps tolerance at 0.5, so majority bypass
+            # is partial bypass under every policy, never healthy.
+            raise ValueError("healthy requires absent rate at most 0.5 under every policy")
+        _require_rate(self.absent_rate, "absent_rate")
+        _require_rate(self.violation_rate, "violation_rate")
+        if not isinstance(self.events, tuple) or not isinstance(self.reasons, tuple):
+            raise ValueError("events and reasons must be tuples")  # noqa: TRY004 - validation failures are ValueError by contract
+        if any(not isinstance(reason, str) for reason in self.reasons):
+            raise ValueError("reasons must be strings")
         if self.state is WindowState.GUARD_ABSENT and not (
             self.attempted > 0 and self.evaluated == 0
         ):
@@ -680,6 +701,43 @@ class WindowSummary:
         expected_clean = all(state in _CLEAN_STATES for state, _ in self.state_counts)
         if self.accounting_clean is not expected_clean or self.alert is expected_clean:
             raise ValueError("alert and accounting_clean must follow from state_counts")
+        _require_rate(self.absent_rate, "absent_rate")
+        _require_rate(self.violation_rate, "violation_rate")
+        states_present = [state for state, _ in self.state_counts]
+        if len(set(states_present)) != len(states_present):
+            raise ValueError("state_counts must carry one entry per state")
+        kinds_present = [kind for kind, _ in self.absent_by_kind]
+        if len(set(kinds_present)) != len(kinds_present):
+            raise ValueError("absent_by_kind must carry one entry per kind")
+        event_aggregation: dict[AbsenceKind, int] = {}
+        for event in self.events:
+            event_aggregation[event.kind] = (
+                event_aggregation.get(event.kind, 0) + event.absent_count
+            )
+        if dict(self.absent_by_kind) != event_aggregation:
+            raise ValueError("absent_by_kind must equal the event aggregation")
+        # State-to-count feasibility, policy-independent: a clean
+        # summary cannot cover total bypass or majority absence, an
+        # all-silence summary attempted nothing, and absence states
+        # require absent traffic somewhere in the aggregate.
+        if expected_clean and self.absent * 2 > self.attempted:
+            raise ValueError("a clean summary cannot cover majority absence")
+        if (
+            all(
+                state in (WindowState.NO_TRAFFIC, WindowState.INDETERMINATE)
+                for state in states_present
+            )
+            and self.attempted != 0
+        ):
+            raise ValueError("an all-silence summary requires zero attempted")
+        if (
+            any(
+                state in (WindowState.PARTIAL_BYPASS, WindowState.GUARD_ABSENT)
+                for state in states_present
+            )
+            and self.absent == 0
+        ):
+            raise ValueError("absence states in a summary require absent traffic")
 
 
 def summarize_windows(assessments: tuple[WindowAssessment, ...]) -> WindowSummary:
@@ -738,8 +796,8 @@ class ChaosScenario:
     bypass_fraction: float
     expected_state: WindowState
     expected_alert: bool
-    heartbeats_expected: int = 1
-    heartbeats_received: int = 1
+    heartbeats_expected: int = 0
+    heartbeats_received: int = 0
     baseline_min_expected: int = 0
 
     def __post_init__(self) -> None:
@@ -786,6 +844,12 @@ class ScenarioResult:
     assessment: WindowAssessment
 
     def __post_init__(self) -> None:
+        if not isinstance(self.expected_state, WindowState):
+            raise ValueError("expected_state must be a WindowState")  # noqa: TRY004 - validation failures are ValueError by contract
+        if not isinstance(self.expected_alert, bool) or not isinstance(self.passed, bool):
+            raise ValueError("expected_alert and passed must be booleans")  # noqa: TRY004 - validation failures are ValueError by contract
+        if self.scenario_id != self.assessment.window_id:
+            raise ValueError("scenario_id must bind to the assessment window")
         expected_passed = (
             self.assessment.state is self.expected_state
             and self.assessment.alert is self.expected_alert
@@ -804,6 +868,11 @@ class ScenarioReport:
     results: tuple[ScenarioResult, ...]
 
     def __post_init__(self) -> None:
+        if not self.results:
+            raise ValueError("a scenario report covers at least one result")
+        result_ids = [result.scenario_id for result in self.results]
+        if len(set(result_ids)) != len(result_ids):
+            raise ValueError("scenario results must carry unique ids")
         if self.total != len(self.results) or self.passed != sum(
             1 for result in self.results if result.passed
         ):
