@@ -148,3 +148,29 @@ jobs:
         run: uv pip install -e ".[dev]" --system
       - name: Reproduce leaderboard methodology (enumerate, fuzz, classify)
         run: pytest tests/test_leaderboard_methodology.py -v --tb=short
+
+  quarantine-audit:
+    name: quarantine audit (suppressed scenario lifecycle)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Install uv
+        uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: true
+      - name: Install dependencies
+        run: uv pip install -e ".[dev]" --system
+      - name: Reconcile quarantine records against the tracker
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: mcp-guard quarantine-audit --records quarantine.json --streaks quarantine-streaks.json --tracker github
+      - name: Upload streak state
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: quarantine-streaks
+          path: quarantine-streaks.json
+          if-no-files-found: ignore
