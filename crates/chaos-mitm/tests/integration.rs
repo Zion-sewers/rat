@@ -306,3 +306,123 @@ fn server_command_flags_do_not_enable_adversarial() {
         String::from_utf8_lossy(&refused.stderr)
     );
 }
+
+#[test]
+fn hang_queued_behind_latency_is_not_a_failure() {
+    // Latency on call 1, hang on call 2, client closes immediately. The
+    // hang only parks after call 1 delivers; shutdown must not sample the
+    // hang flag once, miss it, and exit nonzero.
+    let dir = temp_dir("queued-hang");
+    let scenario = dir.join("scenario.json");
+    std::fs::write(
+        &scenario,
+        r#"{"name":"qh","version":1,"nodes":[
+            {"id":"slow","trigger":{"call_seq":1},
+             "fault":{"kind":"latency","ms":300}},
+            {"id":"hang","trigger":{"call_seq":2},"fault":{"kind":"hang"}}
+        ]}"#,
+    )
+    .unwrap();
+    let recording = dir.join("flight.jsonl");
+    let mut proxy = Command::new(binary())
+        .args([
+            "proxy",
+            "--scenario",
+            scenario.to_str().unwrap(),
+            "--record",
+            recording.to_str().unwrap(),
+            "--",
+            "python3",
+            fixture("fake_mcp.py").to_str().unwrap(),
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    proxy
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(format!("{}{}", call(1, "read_file"), call(2, "read_file")).as_bytes())
+        .unwrap();
+    drop(proxy.stdin.take());
+    let output = proxy.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "queued hang must exit 0: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let delivered = String::from_utf8(output.stdout).unwrap();
+    assert!(delivered.contains("\"id\": 1"), "{delivered}");
+    assert!(!delivered.contains("\"id\": 2"), "{delivered}");
+    // The recording, hang entry included, must replay cleanly.
+    let replayed = Command::new(binary())
+        .args(["replay", "--recording", recording.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        replayed.status.success(),
+        "replay failed: {}",
+        String::from_utf8_lossy(&replayed.stderr)
+    );
+}
+
+#[test]
+fn malformed_tool_call_recording_still_replays() {
+    // A tools/call with an id but no params.name is recorded keyless and
+    // consumes no call_seq; replay must accept what the proxy produced.
+    let dir = temp_dir("malformed");
+    let scenario = dir.join("scenario.json");
+    std::fs::write(
+        &scenario,
+        r#"{"name":"mal","version":1,"nodes":[
+            {"id":"drop","trigger":{"call_seq":1},"fault":{"kind":"drop"}}
+        ]}"#,
+    )
+    .unwrap();
+    let recording = dir.join("flight.jsonl");
+    let traffic = format!(
+        "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{{}}}}\n{}",
+        call(2, "read_file")
+    );
+    let mut proxy = Command::new(binary())
+        .args([
+            "proxy",
+            "--scenario",
+            scenario.to_str().unwrap(),
+            "--record",
+            recording.to_str().unwrap(),
+            "--",
+            "python3",
+            fixture("fake_mcp.py").to_str().unwrap(),
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    proxy
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(traffic.as_bytes())
+        .unwrap();
+    drop(proxy.stdin.take());
+    let output = proxy.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "proxy failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let replayed = Command::new(binary())
+        .args(["replay", "--recording", recording.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        replayed.status.success(),
+        "replay of proxy recording failed: {}",
+        String::from_utf8_lossy(&replayed.stderr)
+    );
+    assert_eq!(replayed.stdout, output.stdout);
+}

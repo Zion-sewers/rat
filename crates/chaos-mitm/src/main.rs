@@ -323,16 +323,33 @@ fn shutdown(
         let _ = kill_tx.send(());
         let _ = wait_rx.recv_timeout(Duration::from_secs(2));
     }
-    // A parked hang fault never drains, so it gets a short window and is
-    // not a failure: the undelivered response is recorded as such. Any
+    // A parked hang fault never drains and is not a failure: the
+    // undelivered response is recorded as such. The hang flag is polled
+    // during the wait, not sampled once, because a hang queued behind a
+    // latency fault only parks after the earlier response delivers. Any
     // other session must drain fully; delays serialize in the pump, so
     // the bound is the scenario's total latency cap, not one fault.
-    let hang = hang_active.load(Ordering::SeqCst);
-    let drain = drain_timeout(total_latency_cap_ms, hang);
-    let drained = done_rx.recv_timeout(drain).is_ok();
+    let deadline = std::time::Instant::now() + drain_timeout(total_latency_cap_ms, false);
+    let mut drained = false;
+    let mut hang = false;
+    loop {
+        if done_rx.try_recv().is_ok() {
+            drained = true;
+            break;
+        }
+        if hang_active.load(Ordering::SeqCst) {
+            hang = true;
+            break;
+        }
+        if std::time::Instant::now() >= deadline {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
     if !drained && !hang {
         eprintln!(
-            "chaos-mitm: response pump did not drain within {drain:?};              recording is truncated and the session is marked failed"
+            "chaos-mitm: response pump did not drain; \
+             recording is truncated and the session is marked failed"
         );
     }
     let _ = child_exited;
@@ -385,13 +402,15 @@ fn pump_client_to_server(
                 replay_key = tool_call_key(&message, call_seq + 1);
                 if let (Some(id), Some(key)) = (message.get("id"), replay_key.clone()) {
                     call_seq += 1;
-                    let faults = engine.faults_for(key.call_seq, &key.tool_name);
                     if let Ok(mut map) = pending.lock() {
                         match map.entry(canonical_json(id)) {
                             std::collections::hash_map::Entry::Vacant(entry) => {
+                                let faults = engine.faults_for(key.call_seq, &key.tool_name);
                                 entry.insert(CallInfo { key, faults });
                             }
                             std::collections::hash_map::Entry::Occupied(_) => {
+                                // Faults are not evaluated, so no node
+                                // burns unapplied on a duplicate id.
                                 eprintln!(
                                     "chaos-mitm: duplicate pending JSON-RPC id {}; \
                                      keeping the first call, session marked failed",
@@ -488,7 +507,8 @@ fn pump_server_to_client(
                 });
             }
             WireAction::Hang => {
-                hang_active.store(true, Ordering::SeqCst);
+                // Record first, then flag: shutdown treats the flag as
+                // proof the hang entry is already in the recording.
                 record(shared_recorder, |recorder| {
                     recorder.entry(
                         Direction::ServerToClient,
@@ -498,6 +518,7 @@ fn pump_server_to_client(
                         &delivered_raw,
                     )
                 });
+                hang_active.store(true, Ordering::SeqCst);
                 // The wire stalls here, by design. Process exit ends it.
                 loop {
                     std::thread::sleep(Duration::from_secs(3600));

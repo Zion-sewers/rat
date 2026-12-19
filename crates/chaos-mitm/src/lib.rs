@@ -764,9 +764,18 @@ fn check_entry_key(
         (Some(key), _) => verify_replay_key(direction, key, raw, client_keys),
         (None, Direction::ClientToServer) => {
             if let Ok(message) = serde_json::from_slice::<Value>(raw) {
-                if message.get("method").and_then(Value::as_str) == Some("tools/call")
+                // Same well-formedness condition the recorder uses: a
+                // malformed tools/call (no string params.name) is recorded
+                // keyless and consumes no sequence number.
+                let well_formed = message.get("method").and_then(Value::as_str)
+                    == Some("tools/call")
                     && message.get("id").is_some()
-                {
+                    && message
+                        .get("params")
+                        .and_then(|params| params.get("name"))
+                        .and_then(Value::as_str)
+                        .is_some();
+                if well_formed {
                     return Err(ChaosError::DigestMismatch(
                         "client tools/call entry is missing its replay key".to_string(),
                     ));
