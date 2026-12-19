@@ -740,3 +740,168 @@ def test_degraded_heartbeat_flowing_traffic_annotates_not_alerts() -> None:
     assessment = assess_window(observation)
     assert assessment.state is WindowState.HEALTHY
     assert any("heartbeat ratio" in r for r in assessment.reasons)
+
+
+def test_majority_bypass_cannot_be_labeled_healthy() -> None:
+    """Regression (critique round 3): policy cap 0.5 binds the type too."""
+    from mcp_guard.guard_absence import (
+        AlertSeverity,
+        GuardAbsenceEvent,
+        WindowAssessment,
+    )
+
+    event = GuardAbsenceEvent(
+        window_id="w-majority",
+        kind=AbsenceKind.TRANSPORT_FAILURE,
+        absent_count=99,
+        attempted=100,
+        kind_absent_rate=0.99,
+    )
+    with pytest.raises(ValueError, match="absent rate at most 0.5"):
+        WindowAssessment(
+            window_id="w-majority",
+            state=WindowState.HEALTHY,
+            alert=False,
+            accounting_clean=True,
+            severity=AlertSeverity.NONE,
+            attempted=100,
+            evaluated=1,
+            violations=0,
+            absent=99,
+            proceeded_unevaluated=99,
+            absent_rate=0.99,
+            violation_rate=0.0,
+            events=(event,),
+            reasons=(),
+        )
+
+
+def test_clean_summary_infeasible_under_total_bypass() -> None:
+    """Honest rate, lying label: the summary type must still reject."""
+    from mcp_guard.guard_absence import GuardAbsenceEvent, WindowSummary
+
+    event = GuardAbsenceEvent(
+        window_id="w-total",
+        kind=AbsenceKind.TRANSPORT_FAILURE,
+        absent_count=100,
+        attempted=100,
+        kind_absent_rate=1.0,
+    )
+    with pytest.raises(ValueError, match="clean summary cannot cover majority"):
+        WindowSummary(
+            windows=1,
+            attempted=100,
+            evaluated=0,
+            violations=0,
+            absent=100,
+            proceeded_unevaluated=0,
+            absent_rate=1.0,
+            violation_rate=None,
+            state_counts=((WindowState.HEALTHY, 1),),
+            absent_by_kind=((AbsenceKind.TRANSPORT_FAILURE, 100),),
+            events=(event,),
+            alert=False,
+            accounting_clean=True,
+        )
+    with pytest.raises(ValueError, match="all-silence summary"):
+        WindowSummary(
+            windows=1,
+            attempted=100,
+            evaluated=100,
+            violations=0,
+            absent=0,
+            proceeded_unevaluated=0,
+            absent_rate=0.0,
+            violation_rate=0.0,
+            state_counts=((WindowState.NO_TRAFFIC, 1),),
+            absent_by_kind=(),
+            events=(),
+            alert=False,
+            accounting_clean=True,
+        )
+    with pytest.raises(ValueError, match="event aggregation"):
+        WindowSummary(
+            windows=1,
+            attempted=100,
+            evaluated=0,
+            violations=0,
+            absent=100,
+            proceeded_unevaluated=0,
+            absent_rate=1.0,
+            violation_rate=None,
+            state_counts=((WindowState.GUARD_ABSENT, 1),),
+            absent_by_kind=((AbsenceKind.TRANSPORT_FAILURE, 100),),
+            events=(
+                GuardAbsenceEvent(
+                    window_id="w-total",
+                    kind=AbsenceKind.GUARD_SHED,
+                    absent_count=100,
+                    attempted=100,
+                    kind_absent_rate=1.0,
+                ),
+            ),
+            alert=True,
+            accounting_clean=False,
+        )
+
+
+def test_strict_types_at_boundaries() -> None:
+    from mcp_guard.guard_absence import AlertSeverity, WindowAssessment
+
+    base = {
+        "window_id": "w-types",
+        "state": WindowState.NO_TRAFFIC,
+        "alert": False,
+        "accounting_clean": True,
+        "severity": AlertSeverity.NONE,
+        "attempted": 0,
+        "evaluated": 0,
+        "violations": 0,
+        "absent": 0,
+        "proceeded_unevaluated": 0,
+        "absent_rate": None,
+        "violation_rate": None,
+        "events": (),
+        "reasons": (),
+    }
+    with pytest.raises(ValueError, match="state must be a WindowState"):
+        WindowAssessment(**{**base, "state": "no_traffic"})  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="must be booleans"):
+        WindowAssessment(**{**base, "alert": 0})  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="must be a number or None"):
+        WindowAssessment(**{**base, "absent_rate": True})  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="must be tuples"):
+        WindowAssessment(**{**base, "reasons": "clean"})  # type: ignore[arg-type]
+
+
+def test_foreign_window_event_rejected() -> None:
+    from mcp_guard.guard_absence import (
+        AlertSeverity,
+        GuardAbsenceEvent,
+        WindowAssessment,
+    )
+
+    foreign = GuardAbsenceEvent(
+        window_id="w-other",
+        kind=AbsenceKind.TRANSPORT_FAILURE,
+        absent_count=100,
+        attempted=100,
+        kind_absent_rate=1.0,
+    )
+    with pytest.raises(ValueError, match="events must belong to this window"):
+        WindowAssessment(
+            window_id="w-mine",
+            state=WindowState.GUARD_ABSENT,
+            alert=True,
+            accounting_clean=False,
+            severity=AlertSeverity.CRITICAL,
+            attempted=100,
+            evaluated=0,
+            violations=0,
+            absent=100,
+            proceeded_unevaluated=0,
+            absent_rate=1.0,
+            violation_rate=None,
+            events=(foreign,),
+            reasons=(),
+        )
