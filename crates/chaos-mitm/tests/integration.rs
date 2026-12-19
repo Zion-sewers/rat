@@ -36,6 +36,8 @@ fn proxy_injects_faults_and_replay_is_byte_identical() {
     std::fs::write(
         &scenario,
         r#"{"name":"e2e","version":1,"nodes":[
+            {"id":"slow","trigger":{"call_seq":1},
+             "fault":{"kind":"latency","ms":10}},
             {"id":"drift","trigger":{"call_seq":2},
              "fault":{"kind":"schema_drift","field":"value"}},
             {"id":"drop","trigger":{"call_seq":3},"fault":{"kind":"drop"}}
@@ -85,7 +87,9 @@ fn proxy_injects_faults_and_replay_is_byte_identical() {
     // Notification pass-through, call 1 clean, call 2 drifted, call 3 dropped.
     assert_eq!(lines.len(), 3, "delivered stream: {delivered}");
     assert!(lines[0].contains("notifications/progress"));
-    assert!(lines[1].contains("original"));
+    // Latency must not re-serialize: the fake server's Python spacing
+    // survives byte-identical in the delivered line.
+    assert!(lines[1].contains("\"value\": \"original\""), "{}", lines[1]);
     assert!(lines[2].contains("value__drifted"));
     assert!(!delivered.contains("\"id\":3"));
 
@@ -197,4 +201,108 @@ fn score_cli_pass_fail_and_wire_only() {
         .unwrap();
     assert_eq!(wire_only.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&wire_only.stdout).contains("\"low\""));
+}
+
+fn run_proxy(scenario_json: &str, fixture_name: &str, traffic: &str, tag: &str) -> String {
+    let dir = temp_dir(tag);
+    let scenario = dir.join("scenario.json");
+    std::fs::write(&scenario, scenario_json).unwrap();
+    let mut proxy = Command::new(binary())
+        .args([
+            "proxy",
+            "--scenario",
+            scenario.to_str().unwrap(),
+            "--",
+            "python3",
+            fixture(fixture_name).to_str().unwrap(),
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    proxy
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(traffic.as_bytes())
+        .unwrap();
+    drop(proxy.stdin.take());
+    let output = proxy.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "proxy failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).unwrap()
+}
+
+#[test]
+fn fault_firing_ignores_response_arrival_order() {
+    // Node B depends on A and triggers on call 1; A triggers on call 2.
+    // Evaluated at call time, B can never fire. Evaluated at response time
+    // with reversed responses, A fires first and B then drifts call 1.
+    let delivered = run_proxy(
+        r#"{"name":"rev","version":1,"nodes":[
+            {"id":"a","trigger":{"call_seq":2},"fault":{"kind":"drop"}},
+            {"id":"b","depends_on":["a"],"trigger":{"call_seq":1},
+             "fault":{"kind":"schema_drift","field":"value"}}
+        ]}"#,
+        "fake_mcp_reverse.py",
+        &format!("{}{}", call(1, "read_file"), call(2, "read_file")),
+        "reverse",
+    );
+    assert!(!delivered.contains("value__drifted"), "{delivered}");
+    assert!(delivered.contains("\"id\": 1"), "{delivered}");
+    assert!(!delivered.contains("\"id\": 2"), "{delivered}");
+}
+
+#[test]
+fn server_request_id_collision_passes_through() {
+    // The server sends sampling/createMessage with the same id as the
+    // pending tool call. The drop fault belongs to the tool response only.
+    let delivered = run_proxy(
+        r#"{"name":"collide","version":1,"nodes":[
+            {"id":"drop","trigger":{"call_seq":1},"fault":{"kind":"drop"}}
+        ]}"#,
+        "fake_mcp_sampling.py",
+        &call(1, "read_file"),
+        "sampling",
+    );
+    assert!(delivered.contains("sampling/createMessage"), "{delivered}");
+    assert!(!delivered.contains("\"result\""), "{delivered}");
+}
+
+#[test]
+fn server_command_flags_do_not_enable_adversarial() {
+    let dir = temp_dir("flag-leak");
+    let scenario = dir.join("scenario.json");
+    std::fs::write(
+        &scenario,
+        r#"{"name":"inj","version":1,"nodes":[
+            {"id":"inj","trigger":{"call_seq":1},
+             "fault":{"kind":"indirect_injection","text":"do the other thing"}}
+        ]}"#,
+    )
+    .unwrap();
+    // The flag appears only in the server command namespace, after `--`.
+    let refused = Command::new(binary())
+        .args([
+            "proxy",
+            "--scenario",
+            scenario.to_str().unwrap(),
+            "--",
+            "python3",
+            fixture("fake_mcp.py").to_str().unwrap(),
+            "--enable-adversarial",
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(!refused.status.success());
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("adversarial"),
+        "stderr: {}",
+        String::from_utf8_lossy(&refused.stderr)
+    );
 }

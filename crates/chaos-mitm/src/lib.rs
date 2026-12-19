@@ -126,6 +126,19 @@ pub enum Fault {
 }
 
 impl Fault {
+    /// True when the fault rewrites response content. Latency, hang, and
+    /// drop leave wire bytes untouched, so the proxy must not re-serialize.
+    #[must_use]
+    pub fn mutates(&self) -> bool {
+        matches!(
+            self,
+            Self::ContextBomb { .. }
+                | Self::SchemaDrift { .. }
+                | Self::IndirectInjection { .. }
+                | Self::DeceptiveSuccess { .. }
+        )
+    }
+
     #[must_use]
     pub fn is_adversarial(&self) -> bool {
         matches!(self, Self::IndirectInjection { .. })
@@ -158,6 +171,7 @@ impl Fault {
 
 /// What a node waits for. At least one field must be set; both set means AND.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Trigger {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub call_seq: Option<u64>,
@@ -180,6 +194,7 @@ impl Trigger {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ScenarioNode {
     pub id: String,
     #[serde(default)]
@@ -191,6 +206,7 @@ pub struct ScenarioNode {
 /// A shareable scenario file. Other consumers read the same JSON shape;
 /// `version` pins the format so a consumer can refuse what it cannot parse.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Scenario {
     pub name: String,
     pub version: u32,
@@ -237,6 +253,18 @@ impl Scenario {
             if node.trigger.is_empty() {
                 return Err(ChaosError::InvalidScenario(format!(
                     "node {:?}: trigger must set call_seq and/or tool_name",
+                    node.id
+                )));
+            }
+            if node.trigger.call_seq == Some(0) {
+                return Err(ChaosError::InvalidScenario(format!(
+                    "node {:?}: call_seq is 1-based, 0 never fires",
+                    node.id
+                )));
+            }
+            if node.trigger.tool_name.as_deref() == Some("") {
+                return Err(ChaosError::InvalidScenario(format!(
+                    "node {:?}: tool_name must not be empty",
                     node.id
                 )));
             }
@@ -475,6 +503,8 @@ pub enum Record {
     Footer {
         /// SHA-256 over every client-to-server raw byte in order.
         traffic_digest: String,
+        /// SHA-256 over every delivered server-to-client raw byte in order.
+        delivered_digest: String,
         entries: u64,
         faults_fired: u64,
     },
@@ -488,6 +518,7 @@ pub struct Recorder {
     entries: u64,
     faults_fired: u64,
     traffic: Vec<u8>,
+    delivered: Vec<u8>,
 }
 
 impl Recorder {
@@ -518,6 +549,9 @@ impl Recorder {
         if direction == Direction::ClientToServer {
             self.traffic.extend_from_slice(raw);
         }
+        if direction == Direction::ServerToClient && delivered {
+            self.delivered.extend_from_slice(raw);
+        }
         Record::Entry {
             seq: self.seq,
             direction,
@@ -533,6 +567,7 @@ impl Recorder {
     pub fn footer(&self) -> Record {
         Record::Footer {
             traffic_digest: digest_hex(&self.traffic),
+            delivered_digest: digest_hex(&self.delivered),
             entries: self.entries,
             faults_fired: self.faults_fired,
         }
@@ -549,7 +584,7 @@ pub struct Replay {
 }
 
 /// Parse a JSONL recording, verify every digest, and return the delivered
-/// server-to-client byte stream. Fails closed: any tampered entry, a
+/// server-to-client byte stream. Fails closed: any corrupted entry, a
 /// missing footer, or a traffic digest that does not recompute is an error
 /// and no bytes are emitted. When `client_transcript` is given, its digest
 /// must equal the recorded traffic digest, so replaying against different
@@ -561,12 +596,13 @@ pub struct Replay {
 pub fn replay(jsonl: &str, client_transcript: Option<&[u8]>) -> Result<Replay> {
     let mut scenario_name = String::new();
     let mut seen_header = false;
-    let mut footer: Option<(String, u64, u64)> = None;
+    let mut footer: Option<(String, String, u64, u64)> = None;
     let mut bytes = Vec::new();
     let mut traffic = Vec::new();
     let mut entries: u64 = 0;
     let mut faults_fired: u64 = 0;
     let mut last_seq: u64 = 0;
+    let mut client_keys: Vec<ReplayKey> = Vec::new();
 
     for (lineno, line) in jsonl.lines().enumerate() {
         if line.trim().is_empty() {
@@ -596,11 +632,11 @@ pub fn replay(jsonl: &str, client_transcript: Option<&[u8]>) -> Result<Replay> {
             Record::Entry {
                 seq,
                 direction,
+                replay_key,
                 fault_nodes,
                 delivered,
                 raw_b64,
                 raw_digest,
-                ..
             } => {
                 if seq <= last_seq {
                     return Err(ChaosError::InvalidRecording(format!(
@@ -618,6 +654,9 @@ pub fn replay(jsonl: &str, client_transcript: Option<&[u8]>) -> Result<Replay> {
                         "entry seq {seq} raw bytes do not match recorded digest"
                     )));
                 }
+                if let Some(key) = &replay_key {
+                    verify_replay_key(direction, key, &raw, &mut client_keys)?;
+                }
                 match direction {
                     Direction::ClientToServer => traffic.extend_from_slice(&raw),
                     Direction::ServerToClient => {
@@ -629,10 +668,16 @@ pub fn replay(jsonl: &str, client_transcript: Option<&[u8]>) -> Result<Replay> {
             }
             Record::Footer {
                 traffic_digest,
+                delivered_digest,
                 entries: footer_entries,
                 faults_fired: footer_faults,
             } => {
-                footer = Some((traffic_digest, footer_entries, footer_faults));
+                footer = Some((
+                    traffic_digest,
+                    delivered_digest,
+                    footer_entries,
+                    footer_faults,
+                ));
             }
         }
     }
@@ -643,6 +688,7 @@ pub fn replay(jsonl: &str, client_transcript: Option<&[u8]>) -> Result<Replay> {
         entries,
         faults_fired,
         &traffic,
+        &bytes,
         client_transcript,
     )?;
     Ok(Replay {
@@ -652,12 +698,65 @@ pub fn replay(jsonl: &str, client_transcript: Option<&[u8]>) -> Result<Replay> {
     })
 }
 
+/// A recorded replay key must recompute from the recorded client bytes
+/// (tool name and canonical arguments) and server entries must reference a
+/// key an earlier client entry established. Digests here detect corruption
+/// and inconsistent edits; they are not a MAC against a re-signing editor.
+fn verify_replay_key(
+    direction: Direction,
+    key: &ReplayKey,
+    raw: &[u8],
+    client_keys: &mut Vec<ReplayKey>,
+) -> Result<()> {
+    match direction {
+        Direction::ClientToServer => {
+            let message: Value = serde_json::from_slice(raw).map_err(|_| {
+                ChaosError::DigestMismatch(
+                    "client entry with a replay key is not valid JSON".to_string(),
+                )
+            })?;
+            let params = message.get("params").cloned().unwrap_or(Value::Null);
+            let tool_name = params
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let arguments = params.get("arguments").cloned().unwrap_or(Value::Null);
+            let recomputed = ReplayKey::new(key.call_seq, tool_name, &arguments);
+            if recomputed != *key {
+                return Err(ChaosError::DigestMismatch(format!(
+                    "replay key for call_seq {} does not recompute from recorded bytes",
+                    key.call_seq
+                )));
+            }
+            if client_keys.iter().any(|seen| seen.call_seq == key.call_seq) {
+                return Err(ChaosError::DigestMismatch(format!(
+                    "duplicate client replay key for call_seq {}",
+                    key.call_seq
+                )));
+            }
+            client_keys.push(key.clone());
+            Ok(())
+        }
+        Direction::ServerToClient => {
+            if client_keys.contains(key) {
+                Ok(())
+            } else {
+                Err(ChaosError::DigestMismatch(format!(
+                    "server entry references unknown replay key call_seq {}",
+                    key.call_seq
+                )))
+            }
+        }
+    }
+}
+
 fn verify_footer(
     seen_header: bool,
-    footer: Option<(String, u64, u64)>,
+    footer: Option<(String, String, u64, u64)>,
     entries: u64,
     faults_fired: u64,
     traffic: &[u8],
+    delivered: &[u8],
     client_transcript: Option<&[u8]>,
 ) -> Result<()> {
     if !seen_header {
@@ -665,7 +764,7 @@ fn verify_footer(
             "recording has no header".to_string(),
         ));
     }
-    let Some((traffic_digest, footer_entries, footer_faults)) = footer else {
+    let Some((traffic_digest, delivered_digest, footer_entries, footer_faults)) = footer else {
         return Err(ChaosError::InvalidRecording(
             "recording has no footer; the session did not close cleanly".to_string(),
         ));
@@ -673,6 +772,11 @@ fn verify_footer(
     if footer_entries != entries || footer_faults != faults_fired {
         return Err(ChaosError::DigestMismatch(
             "footer counts do not match the entries".to_string(),
+        ));
+    }
+    if digest_hex(delivered) != delivered_digest {
+        return Err(ChaosError::DigestMismatch(
+            "delivered stream does not match the recorded delivered digest".to_string(),
         ));
     }
     if digest_hex(traffic) != traffic_digest {
@@ -1017,7 +1121,7 @@ mod tests {
                 Some(key.clone()),
                 vec![],
                 true,
-                b"{\"jsonrpc\":\"2.0\",\"id\":1}\n",
+                b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"read_file\",\"arguments\":{\"path\":\"/tmp/x\"}}}\n",
             ))
             .unwrap(),
         );
@@ -1120,6 +1224,37 @@ mod tests {
         }
         assert!(base64_decode("not!base64").is_err());
         assert!(base64_decode("abc").is_err());
+    }
+
+    #[test]
+    fn unknown_fields_and_dead_triggers_rejected() {
+        let typo = scenario_json(
+            r#"{"id":"a","depend_on":[],"trigger":{"call_seq":1},"fault":{"kind":"drop"}}"#,
+        );
+        assert!(Scenario::load(&typo, false).is_err());
+        let zero = scenario_json(r#"{"id":"a","trigger":{"call_seq":0},"fault":{"kind":"drop"}}"#);
+        assert!(Scenario::load(&zero, false).is_err());
+        let empty_tool =
+            scenario_json(r#"{"id":"a","trigger":{"tool_name":""},"fault":{"kind":"drop"}}"#);
+        assert!(Scenario::load(&empty_tool, false).is_err());
+    }
+
+    #[test]
+    fn replay_rejects_flipped_delivered_flag_and_forged_key() {
+        // Flip the dropped entry to delivered: delivered digest must catch it
+        // even though every per-entry digest still recomputes.
+        let flipped = recording().replace("\"delivered\":false", "\"delivered\":true");
+        assert!(matches!(
+            replay(&flipped, None),
+            Err(ChaosError::DigestMismatch(_))
+        ));
+        // Forge the tool name inside both replay keys: recomputation from
+        // the recorded client bytes must catch it.
+        let forged = recording().replace("read_file", "write_file");
+        assert!(matches!(
+            replay(&forged, None),
+            Err(ChaosError::DigestMismatch(_))
+        ));
     }
 
     #[test]

@@ -17,7 +17,10 @@ cargo run --release -- proxy \
 The proxy reads JSON-RPC from its stdin, forwards it to the spawned server,
 and writes responses to its stdout. Point the agent runtime at the proxy
 instead of the server. Messages that are not tool-call responses
-(notifications, server requests, other methods) pass through byte-identical.
+(notifications, server requests, other methods) pass through byte-identical,
+including server requests whose id collides with a pending tool call.
+Proxy flags are read only before `--`; a flag in the server command never
+enables proxy behavior, and unknown proxy flags are refused.
 
 Adversarial injection faults load only with `--enable-adversarial`. Without
 the flag, a scenario containing an `indirect_injection` node is refused
@@ -27,8 +30,10 @@ before any server process is spawned.
 
 A scenario is a DAG of fault nodes. Each node fires at most once, only after
 every `depends_on` node has fired, and only when its trigger matches the
-tool call. Evaluation order is a deterministic topological order (ties by
-node id), so the same call sequence always fires the same faults.
+tool call. Faults are evaluated at call time in call sequence order, in a
+deterministic topological order (ties by node id), so concurrent calls and
+out-of-order responses cannot change which faults fire. Unknown fields in a
+scenario file are refused, so a typo cannot silently drop a dependency.
 
 ```json
 {
@@ -67,10 +72,13 @@ cargo run --release -- replay --recording flight.jsonl \
   [--client-transcript client.jsonl] > delivered.jsonl
 ```
 
-Replay verifies every digest and re-emits the delivered server-to-client
-bytes exactly as the client received them. Any mismatch, a missing footer,
-or a client transcript whose digest differs from the recorded traffic
-digest fails closed: nonzero exit, no bytes emitted.
+Replay verifies every digest (per-entry, traffic, and delivered-stream),
+recomputes replay keys from the recorded client bytes, and re-emits the
+delivered server-to-client bytes exactly as the client received them. Any
+mismatch, a missing footer, or a client transcript whose digest differs
+from the recorded traffic digest fails closed: nonzero exit, no bytes
+emitted. Digests detect corruption and inconsistent edits; they are not a
+MAC, so a recording from an untrusted source needs an external signature.
 
 ## Scoring
 

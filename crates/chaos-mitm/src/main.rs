@@ -9,26 +9,33 @@
 //! The proxy forwards newline-delimited JSON-RPC between its own
 //! stdin/stdout (the agent runtime side) and a spawned MCP server process.
 //! Tool calls (`tools/call`) are assigned a deterministic `call_seq` in
-//! arrival order; responses are correlated by JSON-RPC id, faults from the
-//! scenario DAG are applied, and every wire line is flight-recorded.
-//! Messages that are not tool-call responses (notifications, server
-//! requests, other methods) pass through byte-identical and are recorded.
+//! arrival order and scenario faults are evaluated at call time, in that
+//! order, so concurrent calls and out-of-order responses cannot change
+//! which faults fire. Responses are correlated by JSON-RPC id, and only
+//! messages with no `method` field count as responses: server-initiated
+//! requests (sampling, elicitation, roots) pass through byte-identical
+//! even when their id collides with a pending tool call. Every wire line
+//! is flight-recorded. Proxy flags are parsed only before `--`; tokens in
+//! the server command never enable proxy behavior.
 //!
 //! Shutdown: when the client side reaches EOF, the server stdin is closed,
-//! the child is waited on, the recording footer is written, and the process
-//! exits. A hang fault parks the server-to-client pump, which is exactly
-//! the wire behavior being simulated; process exit ends it.
+//! the child gets a bounded window to exit before it is killed, the
+//! response pump drains, the recording footer is written, and the process
+//! exits nonzero if recording failed at any point. A hang fault parks the
+//! server-to-client pump, which is exactly the wire behavior being
+//! simulated; process exit ends it.
 
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use chaos_mitm::{
-    apply_faults, canonical_json, replay, score, Direction, Engine, OutcomeContract, Record,
-    Recorder, ReplayKey, Scenario, WireAction,
+    apply_faults, canonical_json, replay, score, Direction, Engine, Fault, OutcomeContract, Record,
+    Recorder, ReplayKey, Scenario, WireAction, MAX_LATENCY_MS,
 };
 use serde_json::Value;
 
@@ -68,18 +75,37 @@ fn fail(message: &str) -> i32 {
 
 struct CallInfo {
     key: ReplayKey,
+    /// Faults evaluated at call time, in `call_seq` order. Applying them at
+    /// response time keeps firing deterministic under concurrent calls.
+    faults: Vec<(String, Fault)>,
 }
 
 type Pending = Arc<Mutex<HashMap<String, CallInfo>>>;
-type SharedRecorder = Arc<Mutex<Option<(Recorder, File)>>>;
+
+struct RecorderState {
+    inner: Option<(Recorder, File)>,
+    closed: bool,
+    failed: bool,
+}
+
+type SharedRecorder = Arc<Mutex<RecorderState>>;
 
 fn record(shared: &SharedRecorder, build: impl FnOnce(&mut Recorder) -> Record) {
     if let Ok(mut guard) = shared.lock() {
-        if let Some((recorder, file)) = guard.as_mut() {
+        if guard.closed {
+            guard.failed = true;
+            eprintln!("chaos-mitm: recording entry arrived after footer; marking failed");
+            return;
+        }
+        if let Some((recorder, file)) = guard.inner.as_mut() {
             let record = build(recorder);
-            if let Ok(line) = serde_json::to_string(&record) {
-                let _ = writeln!(file, "{line}");
-                let _ = file.flush();
+            let written = serde_json::to_string(&record)
+                .map_err(|error| error.to_string())
+                .and_then(|line| writeln!(file, "{line}").map_err(|error| error.to_string()))
+                .and_then(|()| file.flush().map_err(|error| error.to_string()));
+            if let Err(error) = written {
+                guard.failed = true;
+                eprintln!("chaos-mitm: recording write failed: {error}");
             }
         }
     }
@@ -95,13 +121,51 @@ fn tool_call_key(message: &Value, call_seq: u64) -> Option<ReplayKey> {
     Some(ReplayKey::new(call_seq, tool_name, &arguments))
 }
 
+/// Parse proxy flags from the slice before `--` only. Unknown flags are
+/// refused so a typo cannot silently disable recording or gating.
+fn parse_proxy_flags(args: &[String]) -> Result<(Option<String>, Option<String>, bool), String> {
+    let mut scenario = None;
+    let mut record_path = None;
+    let mut adversarial = false;
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--scenario" => {
+                scenario = Some(
+                    args.get(index + 1)
+                        .ok_or("--scenario requires a value")?
+                        .clone(),
+                );
+                index += 2;
+            }
+            "--record" => {
+                record_path = Some(
+                    args.get(index + 1)
+                        .ok_or("--record requires a value")?
+                        .clone(),
+                );
+                index += 2;
+            }
+            "--enable-adversarial" => {
+                adversarial = true;
+                index += 1;
+            }
+            other => return Err(format!("unknown proxy flag {other:?}")),
+        }
+    }
+    Ok((scenario, record_path, adversarial))
+}
+
 fn run_proxy(args: &[String]) -> i32 {
-    let Some(scenario_path) = flag_value(args, "--scenario") else {
-        return fail("proxy requires --scenario FILE");
-    };
-    let adversarial = args.iter().any(|arg| arg == "--enable-adversarial");
     let Some(separator) = args.iter().position(|arg| arg == "--") else {
         return fail("proxy requires `-- SERVER_COMMAND [ARGS...]`");
+    };
+    let (scenario_path, record_path, adversarial) = match parse_proxy_flags(&args[..separator]) {
+        Ok(parsed) => parsed,
+        Err(message) => return fail(&message),
+    };
+    let Some(scenario_path) = scenario_path else {
+        return fail("proxy requires --scenario FILE");
     };
     let server_command = &args[separator + 1..];
     if server_command.is_empty() {
@@ -115,27 +179,15 @@ fn run_proxy(args: &[String]) -> i32 {
         Ok(scenario) => scenario,
         Err(error) => return fail(&error.to_string()),
     };
-    let engine = match Engine::new(scenario.clone()) {
-        Ok(engine) => Arc::new(Mutex::new(engine)),
+    let mut engine = match Engine::new(scenario.clone()) {
+        Ok(engine) => engine,
         Err(error) => return fail(&error.to_string()),
     };
 
-    let shared_recorder: SharedRecorder = Arc::new(Mutex::new(None));
-    if let Some(record_path) = flag_value(args, "--record") {
-        match File::create(&record_path) {
-            Ok(mut file) => {
-                let header = Recorder::header(&scenario);
-                if let Ok(line) = serde_json::to_string(&header) {
-                    let _ = writeln!(file, "{line}");
-                    let _ = file.flush();
-                }
-                if let Ok(mut guard) = shared_recorder.lock() {
-                    *guard = Some((Recorder::new(), file));
-                }
-            }
-            Err(error) => return fail(&format!("cannot create recording {record_path}: {error}")),
-        }
-    }
+    let shared_recorder = match open_recorder(&scenario, record_path) {
+        Ok(shared) => shared,
+        Err(message) => return fail(&message),
+    };
 
     let mut child: Child = match Command::new(&server_command[0])
         .args(&server_command[1..])
@@ -160,39 +212,130 @@ fn run_proxy(args: &[String]) -> i32 {
     };
     let server_writer = Arc::new(Mutex::new(server_stdin));
     let pending: Pending = Arc::new(Mutex::new(HashMap::new()));
+    let hang_active = Arc::new(AtomicBool::new(false));
 
     // Server-to-client pump.
     let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
     {
         let pending = Arc::clone(&pending);
-        let engine = Arc::clone(&engine);
         let shared_recorder = Arc::clone(&shared_recorder);
+        let hang_active = Arc::clone(&hang_active);
         std::thread::spawn(move || {
-            pump_server_to_client(server_stdout, &pending, &engine, &shared_recorder);
+            pump_server_to_client(server_stdout, &pending, &shared_recorder, &hang_active);
             let _ = done_tx.send(());
         });
     }
 
-    // Client-to-server pump on this thread.
-    pump_client_to_server(&server_writer, &pending, &shared_recorder);
+    // Client-to-server pump on this thread; faults evaluate here, at call
+    // time, in deterministic call_seq order.
+    pump_client_to_server(&server_writer, &pending, &shared_recorder, &mut engine);
 
-    // Client EOF: close server stdin so the child can finish, wait for it,
-    // give the response pump a bounded window to drain, then close the
-    // recording with its footer.
+    shutdown(
+        child,
+        server_writer,
+        &done_rx,
+        &hang_active,
+        &shared_recorder,
+    )
+}
+
+fn open_recorder(
+    scenario: &Scenario,
+    record_path: Option<String>,
+) -> Result<SharedRecorder, String> {
+    let shared: SharedRecorder = Arc::new(Mutex::new(RecorderState {
+        inner: None,
+        closed: false,
+        failed: false,
+    }));
+    if let Some(record_path) = record_path {
+        let mut file = File::create(&record_path)
+            .map_err(|error| format!("cannot create recording {record_path}: {error}"))?;
+        let header = Recorder::header(scenario);
+        serde_json::to_string(&header)
+            .map_err(|error| error.to_string())
+            .and_then(|line| writeln!(file, "{line}").map_err(|e| e.to_string()))
+            .and_then(|()| file.flush().map_err(|e| e.to_string()))
+            .map_err(|error| format!("cannot write recording header: {error}"))?;
+        if let Ok(mut guard) = shared.lock() {
+            guard.inner = Some((Recorder::new(), file));
+        }
+    }
+    Ok(shared)
+}
+
+/// Client EOF shutdown: close server stdin, bound the child exit window
+/// (kill on timeout), drain the response pump, then write the footer.
+/// Returns 1 when recording failed at any point.
+fn shutdown(
+    mut child: Child,
+    server_writer: Arc<Mutex<std::process::ChildStdin>>,
+    done_rx: &std::sync::mpsc::Receiver<()>,
+    hang_active: &Arc<AtomicBool>,
+    shared_recorder: &SharedRecorder,
+) -> i32 {
     if let Ok(mut writer) = server_writer.lock() {
         let _ = writer.flush();
     }
+    // Dropping the last writer closes server stdin, signalling EOF.
     drop(server_writer);
-    let _ = child.wait();
-    let _ = done_rx.recv_timeout(Duration::from_secs(2));
-    record(&shared_recorder, |recorder| recorder.footer());
-    0
+    let (kill_tx, kill_rx) = std::sync::mpsc::channel::<()>();
+    let (wait_tx, wait_rx) = std::sync::mpsc::channel::<()>();
+    std::thread::spawn(move || {
+        loop {
+            match child.try_wait() {
+                Ok(Some(_)) | Err(_) => break,
+                Ok(None) => {
+                    if kill_rx.try_recv().is_ok() {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            }
+        }
+        let _ = wait_tx.send(());
+    });
+    let child_exited = wait_rx.recv_timeout(Duration::from_secs(5)).is_ok();
+    if !child_exited {
+        eprintln!("chaos-mitm: server did not exit after stdin EOF; killing it");
+        let _ = kill_tx.send(());
+        let _ = wait_rx.recv_timeout(Duration::from_secs(2));
+    }
+    // A parked hang fault never drains, so it gets a short window;
+    // otherwise allow the longest latency fault to land.
+    let drain = if hang_active.load(Ordering::SeqCst) || !child_exited {
+        Duration::from_millis(200)
+    } else {
+        Duration::from_millis(MAX_LATENCY_MS + 5_000)
+    };
+    let _ = done_rx.recv_timeout(drain);
+    // Close before the footer so a late pump entry cannot land after it;
+    // the footer itself writes directly under the lock.
+    if let Ok(mut guard) = shared_recorder.lock() {
+        guard.closed = true;
+        if let Some((recorder, file)) = guard.inner.as_mut() {
+            let footer = recorder.footer();
+            let written = serde_json::to_string(&footer)
+                .map_err(|error| error.to_string())
+                .and_then(|line| writeln!(file, "{line}").map_err(|e| e.to_string()))
+                .and_then(|()| file.flush().map_err(|e| e.to_string()));
+            if written.is_err() {
+                guard.failed = true;
+            }
+        }
+        i32::from(guard.failed)
+    } else {
+        1
+    }
 }
 
 fn pump_client_to_server(
     server_writer: &Arc<Mutex<std::process::ChildStdin>>,
     pending: &Pending,
     shared_recorder: &SharedRecorder,
+    engine: &mut Engine,
 ) {
     let stdin = io::stdin();
     let mut reader = BufReader::new(stdin.lock());
@@ -211,8 +354,9 @@ fn pump_client_to_server(
                 call_seq += 1;
                 replay_key = tool_call_key(&message, call_seq);
                 if let (Some(id), Some(key)) = (message.get("id"), replay_key.clone()) {
+                    let faults = engine.faults_for(key.call_seq, &key.tool_name);
                     if let Ok(mut map) = pending.lock() {
-                        map.insert(canonical_json(id), CallInfo { key });
+                        map.insert(canonical_json(id), CallInfo { key, faults });
                     }
                 }
             }
@@ -238,8 +382,8 @@ fn pump_client_to_server(
 fn pump_server_to_client(
     server_stdout: std::process::ChildStdout,
     pending: &Pending,
-    engine: &Arc<Mutex<Engine>>,
     shared_recorder: &SharedRecorder,
+    hang_active: &Arc<AtomicBool>,
 ) {
     let mut reader = BufReader::new(server_stdout);
     let stdout = io::stdout();
@@ -255,27 +399,32 @@ fn pump_server_to_client(
         let mut action = WireAction::Forward;
 
         if let Ok(mut message) = serde_json::from_slice::<Value>(&raw) {
-            let call = message.get("id").and_then(|id| {
-                pending
-                    .lock()
-                    .ok()
-                    .and_then(|mut map| map.remove(&canonical_json(id)))
-            });
+            // Only responses correlate: a message carrying `method` is a
+            // server-initiated request or notification, whatever its id.
+            let is_response = message.get("method").is_none() && message.get("id").is_some();
+            let call = if is_response {
+                message.get("id").and_then(|id| {
+                    pending
+                        .lock()
+                        .ok()
+                        .and_then(|mut map| map.remove(&canonical_json(id)))
+                })
+            } else {
+                None
+            };
             if let Some(call) = call {
                 replay_key = Some(call.key.clone());
-                let faults = engine
-                    .lock()
-                    .map(|mut engine| engine.faults_for(call.key.call_seq, &call.key.tool_name))
-                    .unwrap_or_default();
-                if !faults.is_empty() {
-                    fault_nodes = faults.iter().map(|(id, _)| id.clone()).collect();
-                    action = apply_faults(&mut message, &faults);
-                    // Mutated responses are re-serialized; the recorder
-                    // stores the exact delivered bytes, so replay stays
-                    // byte-identical to what the client received.
-                    let mut serialized = canonical_json(&message).into_bytes();
-                    serialized.push(b'\n');
-                    delivered_raw = serialized;
+                if !call.faults.is_empty() {
+                    fault_nodes = call.faults.iter().map(|(id, _)| id.clone()).collect();
+                    action = apply_faults(&mut message, &call.faults);
+                    // Re-serialize only when a fault rewrote content.
+                    // Latency, drop, and hang deliver and record the exact
+                    // server bytes.
+                    if call.faults.iter().any(|(_, fault)| fault.mutates()) {
+                        let mut serialized = canonical_json(&message).into_bytes();
+                        serialized.push(b'\n');
+                        delivered_raw = serialized;
+                    }
                 }
             }
         }
@@ -293,6 +442,7 @@ fn pump_server_to_client(
                 });
             }
             WireAction::Hang => {
+                hang_active.store(true, Ordering::SeqCst);
                 record(shared_recorder, |recorder| {
                     recorder.entry(
                         Direction::ServerToClient,
