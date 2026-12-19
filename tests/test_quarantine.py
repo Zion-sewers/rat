@@ -511,3 +511,19 @@ class TestQuarantineLifecycleClosure:
         err = capsys.readouterr().err
         assert "quarantine cleanup prompt: guard-check" in err
         assert "office:platform" in err
+
+    def test_prompt_annotation_goes_to_stdout_in_actions(self, capsys, monkeypatch) -> None:  # type: ignore[no-untyped-def]
+        from mcp_guard.quarantine import _surface_prompts
+
+        monkeypatch.setenv("GITHUB_ACTIONS", "true")
+        monkeypatch.delenv("GITHUB_STEP_SUMMARY", raising=False)
+        report = run_suite(
+            {"guard-check": lambda: True, "active": lambda: True},
+            (_record(threshold=1),),
+            _tracker(BugState.OPEN),
+            {},
+        )
+        _surface_prompts(report)
+        captured = capsys.readouterr()
+        assert "::warning title=quarantine::" in captured.out
+        assert "guard-check" in captured.out
