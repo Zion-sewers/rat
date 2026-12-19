@@ -299,3 +299,59 @@ def test_spaced_assignment_and_single_quoted_json() -> None:
         ["server", "API_KEY", "=", VALUE, "{'api_key': '" + VALUE + "'}"]
     )
     assert VALUE not in " ".join(redacted)
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["server", "--authorization", "Bearer", VALUE],
+        ["server", "--authorization", "Basic", VALUE],
+        ["server", "--authorization=Bearer", VALUE],
+        ["server", "Authorization=Bearer", VALUE],
+        ["server", "--header", "Authorization: Bearer", VALUE],
+        ["server", "--header=Authorization: Bearer", VALUE],
+        ["server", "--clientSecret", VALUE],
+        ["server", "--privateKey", VALUE],
+        ["server", f"TOKEN_VALUE={VALUE}"],
+        ["server", "--token-value", VALUE],
+        ["server", "--session-id", VALUE],
+        ["server", f"--env=API_KEY={VALUE}"],
+        ["server", f"env=API_KEY={VALUE}"],
+        ["server", f"--config=api_key={VALUE}"],
+    ],
+)
+def test_split_scheme_camel_and_nested_forms_are_redacted(argv: list[str]) -> None:
+    # Review round: a Bearer/Basic scheme split from its credential, a
+    # camelCase secret name, a value/id suffix, and a nested assignment
+    # all leaked the credential token verbatim.
+    redacted = redact_command_args(argv)
+    assert VALUE not in " ".join(redacted)
+    assert REDACTED in " ".join(redacted)
+
+
+def test_split_scheme_keeps_scheme_and_following_args_readable() -> None:
+    redacted = redact_command_args(["server", "--authorization", "Bearer", VALUE, "--port", "8080"])
+    assert redacted == [
+        "server",
+        "--authorization",
+        "Bearer",
+        REDACTED,
+        "--port",
+        "8080",
+    ]
+    text = redact_command_text(f"server --authorization Bearer {VALUE} --port 8080")
+    assert VALUE not in text
+    assert "--port 8080" in text
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["server", "--tokenCount", "5"],
+        ["server", "--keyFile", "/path/to/key.pem"],
+        ["server", "--env=FOO=bar"],
+        ["server", "--port:8080"],
+    ],
+)
+def test_camel_and_nested_non_secrets_stay_readable(argv: list[str]) -> None:
+    assert redact_command_args(argv) == argv

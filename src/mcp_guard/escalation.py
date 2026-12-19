@@ -310,19 +310,51 @@ def _redact_json_member(match: re.Match[str]) -> str:
     return match.group(0)
 
 
+_CAMEL_SEGMENT = re.compile(r"[A-Z]+(?![a-z])|[A-Z][a-z0-9]*|[a-z0-9]+")
+
+
 def _name_is_secret(name: str) -> bool:
-    """Does this flag/env/header name say its value is a credential?"""
-    lowered = name.strip().lstrip("-").lower()
-    if lowered in _JOINED_SECRET_NAMES:
+    """Does this flag/env/header name say its value is a credential?
+
+    Segments split on ``-``/``_`` and camelCase boundaries, so
+    ``clientSecret`` and ``privateKey`` match like ``client-secret`` and
+    ``private-key``. A trailing ``value``/``id`` segment does not dilute
+    an earlier secret segment (``TOKEN_VALUE``, ``--session-id``), while
+    ``--token-count`` and ``--key-file`` stay readable.
+    """
+    stripped = name.strip().lstrip("-")
+    if stripped.lower() in _JOINED_SECRET_NAMES:
         return True
-    segments = [seg for seg in re.split(r"[-_]", lowered) if seg]
+    segments = [
+        seg.lower() for part in re.split(r"[-_]", stripped) for seg in _CAMEL_SEGMENT.findall(part)
+    ]
     if not segments:
         return False
-    strong = any(seg in _STRONG_SECRET_SEGMENTS for seg in segments)
-    return strong or segments[-1] in _FINAL_SECRET_SEGMENTS
+    if any(seg in _STRONG_SECRET_SEGMENTS for seg in segments):
+        return True
+    if segments[-1] in _FINAL_SECRET_SEGMENTS:
+        return True
+    return (
+        len(segments) > 1
+        and segments[-1] in {"value", "id"}
+        and any(seg in _FINAL_SECRET_SEGMENTS for seg in segments[:-1])
+    )
 
 
-def _redact_token_text(token: str) -> str:
+_AUTH_SCHEMES = frozenset({"bearer", "basic"})
+
+
+def _ends_with_auth_scheme(value: str) -> bool:
+    """True when a value is, or ends with, a bare Bearer/Basic scheme
+    whose credential is the NEXT token (``--authorization Bearer <tok>``,
+    ``Authorization=Bearer <tok>``)."""
+    lowered = value.strip().lower()
+    return lowered in _AUTH_SCHEMES or lowered.endswith(
+        (" bearer", " basic", ":bearer", ":basic", "=bearer", "=basic")
+    )
+
+
+def _redact_token_text(token: str, _depth: int = 0) -> str:
     """Redact secret material inside one argument token.
 
     Covers env-style assignments (``API_KEY=<value>``), sensitive header
@@ -333,6 +365,15 @@ def _redact_token_text(token: str) -> str:
     assignment = _ASSIGNMENT.match(token)
     if assignment and _name_is_secret(assignment.group(1)):
         return f"{assignment.group(1)}={REDACTED}"
+    if assignment and _ASSIGNMENT.match(assignment.group(2)):
+        # Nested assignment (--env=API_KEY=<value>, env=API_KEY=<value>):
+        # the outer name is innocent, the inner one decides. Depth-capped;
+        # past the cap the whole value is redacted (fail closed) rather
+        # than recursing on adversarial nesting.
+        if _depth >= 8:
+            return f"{assignment.group(1)}={REDACTED}"
+        inner = _redact_token_text(assignment.group(2), _depth + 1)
+        return f"{assignment.group(1)}={inner}"
     header = _HEADER_LINE.match(token)
     if header and _name_is_secret(header.group(1)):
         return f"{header.group(1)}: {REDACTED}"
@@ -368,6 +409,11 @@ def redact_command_args(argv: Sequence[str]) -> list[str]:
                 open_quote = ""
             continue
         if expect_secret:
+            if token.lower() in _AUTH_SCHEMES:
+                # --authorization Bearer <credential>: the scheme is not
+                # the secret; the credential is the next token.
+                redacted.append(token)
+                continue
             redacted.append(REDACTED)
             expect_secret = False
             if len(token) > 1 and token[0] in "\"'" and not token.endswith(token[0]):
@@ -376,6 +422,8 @@ def redact_command_args(argv: Sequence[str]) -> list[str]:
         if expect_header:
             redacted.append(_redact_token_text(token))
             expect_header = False
+            if _ends_with_auth_scheme(token):
+                expect_secret = True
             continue
         if pending_name:
             pending_name = False
@@ -390,11 +438,29 @@ def redact_command_args(argv: Sequence[str]) -> list[str]:
         if token.startswith("-") and token not in ("-", "--"):
             flag, eq, _value = token.partition("=")
             if eq and _name_is_secret(flag):
-                redacted.append(f"{flag}={REDACTED}")
+                if _ends_with_auth_scheme(_value):
+                    redacted.append(token)
+                    expect_secret = True
+                else:
+                    redacted.append(f"{flag}={REDACTED}")
                 continue
             flag_c, colon, _colon_value = token.partition(":")
             if colon and _name_is_secret(flag_c):
-                redacted.append(f"{flag_c}:{REDACTED}")
+                if _ends_with_auth_scheme(_colon_value):
+                    redacted.append(token)
+                    expect_secret = True
+                else:
+                    redacted.append(f"{flag_c}:{REDACTED}")
+                continue
+            if eq and not _is_header_flag(flag):
+                redacted.append(f"{flag}={_redact_token_text(_value)}")
+                if _ends_with_auth_scheme(_value):
+                    expect_secret = True
+                continue
+            if colon and not eq:
+                redacted.append(f"{flag_c}:{_redact_token_text(_colon_value)}")
+                if _ends_with_auth_scheme(_colon_value):
+                    expect_secret = True
                 continue
             if not eq and _name_is_secret(token):
                 redacted.append(token)
@@ -406,9 +472,20 @@ def redact_command_args(argv: Sequence[str]) -> list[str]:
                 continue
             if eq and _is_header_flag(flag):
                 redacted.append(f"{flag}={_redact_token_text(_value)}")
+                if _ends_with_auth_scheme(_value):
+                    expect_secret = True
                 continue
         if token.startswith("-H") and len(token) > 2:
             redacted.append("-H" + _redact_token_text(token[2:].lstrip("=")))
+            continue
+        assignment = _ASSIGNMENT.match(token)
+        if (
+            assignment
+            and _name_is_secret(assignment.group(1))
+            and _ends_with_auth_scheme(assignment.group(2))
+        ):
+            redacted.append(token)
+            expect_secret = True
             continue
         candidate = bool(re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", token))
         pending_name = candidate and _name_is_secret(token) and ("_" in token or token.isupper())
