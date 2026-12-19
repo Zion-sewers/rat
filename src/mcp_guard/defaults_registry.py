@@ -4657,6 +4657,99 @@ DEFAULTS: list[Default] = [
         ),
         location="src/mcp_guard/quarantine.py",
     ),
+    Default(
+        id="quarantine:parse_quarantine_record:flake",
+        kind="dict-fallback",
+        value="False",
+        rationale=(
+            "A record without a flake tag is not flake-tagged, so it "
+            "stays eligible for the cleanup prompt. The five-field "
+            "contract shape loads; only an explicit true exempts a "
+            "record from the prompt."
+        ),
+        location="src/mcp_guard/quarantine.py",
+    ),
+    Default(
+        id="quarantine:run_suite:except:Exception",
+        kind="except-path",
+        value="Exception",
+        rationale=(
+            "A tracker lookup that raises cannot answer, so the "
+            "record reconciles as UNKNOWN: suppression stays, no "
+            "cleanup prompt, suite does not read green. A tracker "
+            "outage must never lift a suppression by crashing."
+        ),
+        location="src/mcp_guard/quarantine.py",
+    ),
+    Default(
+        id="quarantine:GitHubTracker.__call__:except:Exception",
+        kind="except-path",
+        value="Exception",
+        rationale=(
+            "Any GitHub fetch failure, transport or parse, maps to "
+            "UNKNOWN rather than propagating or guessing a state. "
+            "Only an explicit open or closed answer from the "
+            "tracker changes a suppression."
+        ),
+        location="src/mcp_guard/quarantine.py",
+    ),
+    Default(
+        id="quarantine:GitHubTracker.__call__:state",
+        kind="dict-fallback",
+        value="None",
+        rationale=(
+            "A tracker payload without a state field is not "
+            "evidence of open or closed; None falls through to "
+            "UNKNOWN, keeping the suppression unverified."
+        ),
+        location="src/mcp_guard/quarantine.py",
+    ),
+    Default(
+        id="quarantine:_github_fetch_json:GITHUB_TOKEN",
+        kind="dict-fallback",
+        value="None",
+        rationale=(
+            "No token in the environment means an unauthenticated "
+            "GitHub read, which still answers for public repos and "
+            "fails to UNKNOWN where it cannot. Absence of a token "
+            "never fabricates a tracker state."
+        ),
+        location="src/mcp_guard/quarantine.py",
+    ),
+    Default(
+        id="quarantine:main:except:(OSError, ValueError)",
+        kind="except-path",
+        value="(OSError, ValueError)",
+        rationale=(
+            "Unreadable or invalid records and streak files are "
+            "input errors exiting 2 with no report, so a broken "
+            "records file fails the audit loudly instead of "
+            "running an unreconciled suite."
+        ),
+        location="src/mcp_guard/quarantine.py",
+    ),
+    Default(
+        id="quarantine:main:except:ValueError",
+        kind="except-path",
+        value="ValueError",
+        rationale=(
+            "A records file naming unknown checks or duplicate "
+            "records is an input error exiting 2; the audit never "
+            "silently drops a suppression it cannot reconcile."
+        ),
+        location="src/mcp_guard/quarantine.py",
+    ),
+    Default(
+        id="quarantine:main:except:OSError",
+        kind="except-path",
+        value="OSError",
+        rationale=(
+            "Streak state that cannot be saved exits 2 instead of "
+            "reporting success, because a lost streak file "
+            "restarts sustained-pass counting and delays cleanup."
+        ),
+        location="src/mcp_guard/quarantine.py",
+    ),
 ]
 
 BY_ID: dict[str, Default] = {d.id: d for d in DEFAULTS}
