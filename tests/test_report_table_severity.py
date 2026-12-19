@@ -132,6 +132,12 @@ def test_one_past_cap_truncates_exactly_one() -> None:
     assert "... and 1 more findings" in table
 
 
+def test_no_findings_renders_no_findings_section() -> None:
+    table = _table([])
+    assert "FINDINGS" not in table
+    assert "more findings" not in table
+
+
 def test_severity_rank_covers_the_closed_severity_set() -> None:
     """A new Severity member must get a rank, not a silent KeyError path
     discovered in production output."""
