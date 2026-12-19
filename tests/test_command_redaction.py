@@ -278,3 +278,22 @@ def test_cli_report_never_holds_space_containing_secret(
     assert "second-half" not in caplog.text
     data = json.loads(emitted)
     assert data["server"] == f"some-server --password {REDACTED}"
+
+
+def test_lowercase_h_does_not_swallow_secret_flag() -> None:
+    # -h is help/host in many servers, not the -H header flag: treating
+    # it as a header flag would consume --api-key as a header value and
+    # leave the secret bare.
+    redacted = redact_command_args(["server", "-h", "localhost", "--api-key", VALUE])
+    assert VALUE not in " ".join(redacted)
+    assert redacted == ["server", "-h", "localhost", "--api-key", REDACTED]
+
+
+def test_combined_header_and_colon_flag_forms() -> None:
+    redacted = redact_command_args(["server", f"-HAuthorization: {VALUE}", f"--api-key:{VALUE}"])
+    assert VALUE not in " ".join(redacted)
+
+
+def test_spaced_assignment_and_single_quoted_json() -> None:
+    redacted = redact_command_args(["server", "API_KEY", "=", VALUE, "{'api_key': '" + VALUE + "'}"])
+    assert VALUE not in " ".join(redacted)
