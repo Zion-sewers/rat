@@ -354,6 +354,17 @@ def _ends_with_auth_scheme(value: str) -> bool:
     )
 
 
+def _header_value_pending(text: str) -> bool:
+    """True when ``text`` is a sensitive header line with no credential
+    yet (``Authorization:``, ``X-Api-Key: Bearer``): the credential is
+    the next token."""
+    header = _HEADER_LINE.match(text.strip())
+    if not header or not _name_is_secret(header.group(1)):
+        return False
+    value = header.group(2).strip().lower()
+    return value == "" or value in _AUTH_SCHEMES
+
+
 def _redact_token_text(token: str) -> str:
     return _redact_token_text_at_depth(token, 0)
 
@@ -401,6 +412,14 @@ def redact_command_args(argv: Sequence[str]) -> list[str]:
     redact only when the header name is sensitive. Every other token
     passes through ``_redact_token_text``.
     """
+    if isinstance(argv, (str, bytes)):
+        # str satisfies Sequence[str] for the type checker but iterates
+        # character by character here, which would fail open on a joined
+        # command string. Refuse it; redact_command_text is that API.
+        raise TypeError(
+            "redact_command_args takes an argv sequence, not a joined "
+            "command string; use redact_command_text"
+        )
     redacted: list[str] = []
     expect_secret = False
     expect_header = False
@@ -426,7 +445,7 @@ def redact_command_args(argv: Sequence[str]) -> list[str]:
         if expect_header:
             redacted.append(_redact_token_text(token))
             expect_header = False
-            if _ends_with_auth_scheme(token):
+            if _ends_with_auth_scheme(token) or _header_value_pending(token):
                 expect_secret = True
             continue
         if pending_name:
@@ -442,7 +461,7 @@ def redact_command_args(argv: Sequence[str]) -> list[str]:
         if token.startswith("-") and token not in ("-", "--"):
             flag, eq, _value = token.partition("=")
             if eq and _name_is_secret(flag):
-                if _ends_with_auth_scheme(_value):
+                if _value == "" or _ends_with_auth_scheme(_value):
                     redacted.append(token)
                     expect_secret = True
                 else:
@@ -450,7 +469,7 @@ def redact_command_args(argv: Sequence[str]) -> list[str]:
                 continue
             flag_c, colon, _colon_value = token.partition(":")
             if colon and _name_is_secret(flag_c):
-                if _ends_with_auth_scheme(_colon_value):
+                if _colon_value.strip() == "" or _ends_with_auth_scheme(_colon_value):
                     redacted.append(token)
                     expect_secret = True
                 else:
@@ -476,19 +495,26 @@ def redact_command_args(argv: Sequence[str]) -> list[str]:
                 continue
             if eq and _is_header_flag(flag):
                 redacted.append(f"{flag}={_redact_token_text(_value)}")
-                if _ends_with_auth_scheme(_value):
+                if _ends_with_auth_scheme(_value) or _header_value_pending(_value):
                     expect_secret = True
                 continue
         if token.startswith("-H") and len(token) > 2:
-            redacted.append("-H" + _redact_token_text(token[2:].lstrip("=")))
+            combined = token[2:].lstrip("=")
+            redacted.append("-H" + _redact_token_text(combined))
+            if _ends_with_auth_scheme(combined) or _header_value_pending(combined):
+                expect_secret = True
             continue
         assignment = _ASSIGNMENT.match(token)
         if (
             assignment
             and _name_is_secret(assignment.group(1))
-            and _ends_with_auth_scheme(assignment.group(2))
+            and (assignment.group(2) == "" or _ends_with_auth_scheme(assignment.group(2)))
         ):
             redacted.append(token)
+            expect_secret = True
+            continue
+        if _header_value_pending(token):
+            redacted.append(_redact_token_text(token))
             expect_secret = True
             continue
         candidate = bool(re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", token))

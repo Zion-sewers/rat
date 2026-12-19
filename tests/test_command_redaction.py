@@ -355,3 +355,35 @@ def test_split_scheme_keeps_scheme_and_following_args_readable() -> None:
 )
 def test_camel_and_nested_non_secrets_stay_readable(argv: list[str]) -> None:
     assert redact_command_args(argv) == argv
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["server", "-H", "Authorization:", VALUE],
+        ["server", "--header", "Authorization:", VALUE],
+        ["server", "--header=Authorization:", VALUE],
+        ["server", "-HAuthorization:", VALUE],
+        ["server", "Authorization:", VALUE],
+        ["server", "X-Api-Key:", VALUE],
+        ["server", "--api-key:", VALUE],
+        ["server", "--api-key=", VALUE],
+        ["server", "API_KEY=", VALUE],
+        ["server", "--header", "X-Api-Key:", VALUE],
+    ],
+)
+def test_empty_secret_value_means_credential_is_next_token(argv: list[str]) -> None:
+    # Review round 2: a sensitive name with an empty value (split header
+    # line, --flag=, NAME=) redacted the empty value and left the actual
+    # credential as the next bare token, in every report format.
+    redacted = redact_command_args(argv)
+    assert VALUE not in " ".join(redacted)
+    assert REDACTED in " ".join(redacted)
+    assert VALUE not in redact_command_text(" ".join(argv))
+
+
+def test_joined_string_is_refused_at_argv_boundary() -> None:
+    # str satisfies Sequence[str] for the type checker but iterates
+    # character by character, failing open. The argv API refuses it.
+    with pytest.raises(TypeError):
+        redact_command_args(f"server --api-key {VALUE}")  # type: ignore[arg-type]
