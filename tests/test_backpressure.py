@@ -402,3 +402,96 @@ def test_gateway_policy_file_backpressure_section() -> None:
         GatewayPolicy.from_mapping({"backpressure": {"capacity": "7"}})
     with pytest.raises(TypeError):
         GatewayPolicy.from_mapping({"backpressure": 7})
+
+
+# --- fix-forward: drain in-flight, bounded log, CLI intake -------------------
+
+
+def test_drain_examination_stays_in_flight_in_accounting() -> None:
+    queue = _queue(1)
+    queue.submit(1)
+    snapshots = []
+
+    def examine(item: int) -> int:
+        snapshots.append(queue.accounting())
+        # The slot of the request being examined cannot be reused.
+        assert isinstance(queue.submit(2), OverflowRejection)
+        return item
+
+    drained = queue.drain_one(examine)
+    assert drained is not None and drained.result == 1
+    mid = snapshots[0]
+    assert not mid.terminal
+    assert (mid.submitted, mid.examined, mid.queued) == (1, 0, 1)
+    final = queue.accounting()
+    assert final.terminal
+    assert (final.submitted, final.examined, final.rejected_overflow) == (2, 1, 1)
+
+
+def test_saturation_event_log_is_bounded_ring() -> None:
+    queue = _queue(1)
+    queue.submit(0)
+    for i in range(500):
+        assert isinstance(queue.submit(i), OverflowRejection)
+    events = queue.saturation_events()
+    assert len(events) == 128
+    assert events[-1].rejected_total == 500
+    assert events[-1].seq == 500
+    assert queue.accounting().rejected_overflow == 500
+
+
+def test_overflow_response_carries_retry_guidance() -> None:
+    queue = _queue(1)
+    queue.submit(1)
+    rejection = queue.submit(2)
+    assert isinstance(rejection, OverflowRejection)
+    response = overflow_response(rejection)
+    marker = response["mcp_guard_backpressure"]
+    assert isinstance(marker, dict)
+    assert marker["retry_after_seconds"] == 1
+    problem = parse_problem(response["problem"])  # type: ignore[arg-type]
+    assert "retry" in problem.detail
+
+
+def test_cli_bounded_line_intake_flood_rejects_explicitly(capsys) -> None:  # type: ignore[no-untyped-def]
+    import threading
+
+    from mcp_guard.cli import _BoundedLineIntake
+
+    release = threading.Event()
+    handled: list[str] = []
+
+    def slow_handle(line: str) -> None:
+        handled.append(line)
+        release.wait(timeout=10)
+
+    intake = _BoundedLineIntake(
+        [f"line-{i}" for i in range(20)],
+        BackpressurePolicy(capacity=5),
+        threading.Lock(),
+    )
+    runner = threading.Thread(target=lambda: intake.run(slow_handle), daemon=True)
+    runner.start()
+    # Wait until the producer has submitted all 20 lines: 5 admitted
+    # (1 in flight + 4 queued), 15 explicitly rejected.
+    deadline = threading.Event()
+    for _ in range(200):
+        if intake.queue.accounting().submitted == 20:
+            break
+        deadline.wait(0.01)
+    accounting = intake.queue.accounting()
+    assert accounting.submitted == 20
+    assert accounting.rejected_overflow == 15
+    assert accounting.queued == 5
+    release.set()
+    runner.join(timeout=10)
+    assert not runner.is_alive()
+    assert handled == [f"line-{i}" for i in range(5)]
+    final = intake.accounting_dict()
+    assert final["submitted"] == 20
+    assert final["examined"] == 5
+    assert final["rejected_overflow"] == 15
+    assert final["queued"] == 0
+    out_lines = [line for line in capsys.readouterr().out.splitlines() if line.strip()]
+    assert len(out_lines) == 15
+    assert all('"rejected_overflow": true' in line for line in out_lines)

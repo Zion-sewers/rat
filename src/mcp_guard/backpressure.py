@@ -46,7 +46,12 @@ Contract, fail-closed at every boundary:
   event. A flood that forces overflow rejections is visible as an
   attack pattern, not absorbed as latency.
 
-Live consumer: ``Gateway.call_tool`` admits every call through a
+Live consumers: the gateway CLI reads stdin lines through a
+``BoundedIntakeQueue`` producer (submit/drain_one, capacity from the
+same policy), so a flooded CLI session refuses lines explicitly
+instead of queueing them unbounded in the pipe, and the
+``gateway_closed`` line carries the intake accounting.
+``Gateway.call_tool`` admits every call through a
 ``BoundedIntakeQueue`` slot before any examination (before intake
 normalization, identity, trust, and rule-of-two checks). The slot is
 held for the whole examination and released on every exit path,
@@ -70,10 +75,19 @@ Deliberate boundaries (not hidden):
   one is what keeps the reconciliation honest. Capacity 1 therefore
   refuses reentrant calls explicitly instead of deadlocking or
   passing them unexamined.
-- "Examined" counts a request taken for examination, including one
-  whose examination raises: the request terminated under the guard,
-  it did not pass unexamined, and the exception is the signal. The
-  verdict itself belongs to the examination path, not to admission.
+- "Examined" counts a request whose examination terminated,
+  including one whose examination raises: the request terminated
+  under the guard, it did not pass unexamined, and the exception is
+  the signal. While examination runs the request stays in flight in
+  the accounting, so no snapshot reads terminal mid-examination.
+  The verdict itself belongs to the examination path, not to
+  admission.
+- The saturation event log is a bounded ring (most recent 128
+  refusals): the flood this component exists for cannot grow
+  process memory through its own rejection log. Full totals live
+  in the accounting. The gateway audit log remains append-only by
+  design (every call records events there); operators shipping it
+  to a SIEM bound retention there, as with every other event kind.
 - The default capacity (32) is this unit's calibration, not a paper
   number: large enough that sequential and modestly concurrent
   callers never see it, small enough that a flood is refused at
@@ -113,6 +127,15 @@ __all__ = [
 ]
 
 _DEFAULT_CAPACITY = 32
+# Retry guidance carried on every overflow rejection (adaptation
+# calibration): the request was not sent, so a retry after this delay
+# cannot double-execute it. One second is a floor signal, not a
+# promise that capacity will have drained by then.
+_RETRY_AFTER_SECONDS = 1
+# Retained saturation events: a bounded ring, never one retained
+# object per rejected flood packet. Totals in the accounting and in
+# each retained event keep the full rate derivable after eviction.
+_MAX_RETAINED_SATURATION_EVENTS = 128
 
 T = TypeVar("T")
 R = TypeVar("R")
@@ -208,11 +231,13 @@ def overflow_response(rejection: OverflowRejection) -> JsonDict:
         "Guard intake queue is saturated",
         503,
         "the guard intake queue is full; the request was rejected "
-        "without examination and was not sent",
+        "without examination and was not sent, so retrying later or "
+        "routing to another guard instance is safe",
         extensions=(
             ("queue_depth", rejection.queue_depth),
             ("capacity", rejection.capacity),
             ("outcome", rejection.outcome.value),
+            ("retry_after_seconds", _RETRY_AFTER_SECONDS),
         ),
     )
     return {
@@ -223,6 +248,7 @@ def overflow_response(rejection: OverflowRejection) -> JsonDict:
             "capacity": rejection.capacity,
             "submitted_total": rejection.submitted_total,
             "rejected_total": rejection.rejected_total,
+            "retry_after_seconds": _RETRY_AFTER_SECONDS,
         },
         "problem": problem.to_dict(),
     }
@@ -376,7 +402,9 @@ class BoundedIntakeQueue(Generic[T]):
         self._examined = 0
         self._rejected = 0
         self._next_ticket = 0
-        self._saturation_events: list[SaturationEvent] = []
+        self._saturation_events: deque[SaturationEvent] = deque(
+            maxlen=_MAX_RETAINED_SATURATION_EVENTS
+        )
 
     @property
     def policy(self) -> BackpressurePolicy:
@@ -402,7 +430,13 @@ class BoundedIntakeQueue(Generic[T]):
             )
 
     def saturation_events(self) -> tuple[SaturationEvent, ...]:
-        """Every overflow refusal so far, in order (the security log)."""
+        """The retained window of overflow refusals, in order.
+
+        Bounded ring (most recent 128): a flood cannot grow process
+        memory through the rejection log. The full totals live in
+        :meth:`accounting` and in each event's running totals, so
+        the rejection rate stays derivable after eviction.
+        """
         with self._lock:
             return tuple(self._saturation_events)
 
@@ -413,7 +447,7 @@ class BoundedIntakeQueue(Generic[T]):
         depth = len(self._queue) + len(self._in_flight)
         self._saturation_events.append(
             SaturationEvent(
-                seq=len(self._saturation_events) + 1,
+                seq=self._rejected,
                 queue_depth=depth,
                 capacity=self._policy.capacity,
                 submitted_total=self._submitted,
@@ -451,17 +485,27 @@ class BoundedIntakeQueue(Generic[T]):
     def drain_one(self, examine: Callable[[T], R]) -> Examined[R] | None:
         """Examine the oldest queued request, FIFO; None when empty.
 
-        The request counts as examined from the moment it is taken:
-        if ``examine`` raises, the request still terminated under the
-        guard (never passed unexamined), the exception propagates as
-        the signal, and the accounting still reconciles.
+        The request stays in flight (counted in depth and in the
+        accounting's queued term) for the whole examination, and
+        counts as examined only when the examination terminates: a
+        snapshot taken mid-examination never reads terminal, and a
+        concurrent submit cannot reuse the slot of a request still
+        being examined. If ``examine`` raises, the request still
+        terminated under the guard (never passed unexamined), the
+        exception propagates as the signal, and the accounting still
+        reconciles.
         """
         with self._lock:
             if not self._queue:
                 return None
             ticket, item = self._queue.popleft()
-            self._examined += 1
-        result = examine(item)
+            self._in_flight.add(ticket)
+        try:
+            result = examine(item)
+        finally:
+            with self._lock:
+                self._in_flight.discard(ticket)
+                self._examined += 1
         return Examined(result=result, ticket=ticket)
 
     def admit(self) -> AdmissionTicket | OverflowRejection:

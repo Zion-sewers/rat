@@ -2209,8 +2209,20 @@ Contract (`src/mcp_guard/backpressure.py`, live consumer
 
 The synchronous gateway holds an admission slot for the whole
 examination (depth is the in-flight count, released on every exit
-path including exceptions); embedders that queue work use
-`submit`/`drain_one` under the same capacity and accounting.
+path including exceptions). The gateway CLI is a live
+`submit`/`drain_one` consumer: a producer thread submits stdin
+lines to the bounded queue (same policy capacity) and the session
+thread drains FIFO, so a flooded session refuses lines with an
+explicit `rejected_overflow` line instead of queueing them
+unbounded in the stdin pipe; the `gateway_closed` line carries the
+intake accounting (capacity, submitted, examined,
+rejected_overflow, queued). Embedders that queue work use the same
+`submit`/`drain_one` pair under the same accounting. The
+saturation event log is a bounded ring (most recent 128 refusals)
+with full totals in the accounting, so the flood cannot grow
+process memory through the rejection log. Every overflow response
+carries `retry_after_seconds`: the request was not sent, so retry
+cannot double-execute it.
 Admission is per gateway instance, in memory, like the idempotency
 store; a nested call on the same gateway consumes a second slot.
 The default capacity is this unit's calibration, not a paper

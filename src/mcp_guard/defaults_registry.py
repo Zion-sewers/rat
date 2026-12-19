@@ -3910,6 +3910,31 @@ DEFAULTS: list[Default] = [
         ),
         location="src/mcp_guard/gateway.py",
     ),
+    Default(
+        id="cli:_BoundedLineIntake._produce:except:BaseException",
+        kind="except-path",
+        value="BaseException",
+        rationale=(
+            "A producer-thread stdin failure is captured and "
+            "re-raised on the session thread after admitted lines "
+            "drain, so abnormal-exit teardown sees it exactly as a "
+            "direct stdin iteration failure; it is never swallowed "
+            "and never lets queued lines pass unexamined."
+        ),
+        location="src/mcp_guard/cli.py",
+    ),
+    Default(
+        id="cli:_BoundedLineIntake._produce:problem",
+        kind="dict-fallback",
+        value="None",
+        rationale=(
+            "The overflow response always carries its RFC 9457 "
+            "problem; the .get default only guards the print shape "
+            "so a rejection line is emitted even if the response "
+            "shape changes, never a silent drop of the refusal."
+        ),
+        location="src/mcp_guard/cli.py",
+    ),
     # --- safety_outcomes.py + cli safety-eval (rat #85) -------------------
     Default(
         id="safety_outcomes:_parse_enum:except:ValueError",
