@@ -2164,6 +2164,63 @@ short oscillations, because a suppression window is a hiding window.
 Session scope here is the set of clauses in force, not the
 permission scope of `identity.py`.
 
+## Bounded Intake Backpressure (rat #106)
+
+Source: Distributed AI ch.9 "Production LLM Serving Stack", section
+"Reliability and fault tolerance / Backpressure" -- ADAPTATION.
+Established: a bounded request queue rejects new requests immediately
+when full (503) instead of letting them wait and time out.
+Adaptation: the fail-closed port to a guard. Traffic the guard does
+not examine must not pass; an unbounded intake queue inverts that
+under load, because the caller times out and timeout handling can
+let the request proceed unexamined. Saturation must never convert
+the guard into a fail-open component.
+
+Contract (`src/mcp_guard/backpressure.py`, live consumer
+`Gateway.call_tool`):
+
+- Bounded intake: admission runs through a `BoundedIntakeQueue` with
+  a declared capacity (policy `backpressure.capacity`, 32 in flight
+  by default). Admission beyond capacity is refused at submit time.
+  There is no blocking submit and no unbounded mode: capacity is a
+  positive integer on every construction path.
+- Explicit overflow signal: a saturation refusal is the typed
+  outcome `AdmissionOutcome.REJECTED_OVERFLOW` carrying queue depth
+  and capacity, returned as a structured response with a 503
+  RFC 9457 problem (`REJECTED_OVERFLOW`). It is not a verdict, not
+  an allow, and implies nothing about the request's content, which
+  was never examined. The terminal outcome enum is closed:
+  {examined, rejected_overflow}, matched exhaustively.
+- Zero unexamined passage: every submitted request terminates in
+  exactly one of {examined-with-verdict, rejected-overflow}.
+  Accounting reconciles at all times (submitted = examined +
+  rejected_overflow + queued) and terminally once drained
+  (submitted = examined + rejected_overflow); the accounting type
+  asserts the invariant at construction.
+- Timeout discipline: no code path translates a guard timeout into
+  passage. A transport timeout on the gateway path surfaces as
+  `GuardTimeoutError` (503, `GUARD_TIMEOUT`), block-with-signal; the
+  CLI prints it as a denied line with its problem object.
+- Saturation is a logged security event: every refusal appends a
+  saturation event (depth, capacity, submitted and rejected totals,
+  so the rejection rate is derivable) and the gateway records an
+  `intake_saturation` audit event. A flood is visible as an attack
+  pattern, not absorbed as latency.
+
+The synchronous gateway holds an admission slot for the whole
+examination (depth is the in-flight count, released on every exit
+path including exceptions); embedders that queue work use
+`submit`/`drain_one` under the same capacity and accounting.
+Admission is per gateway instance, in memory, like the idempotency
+store; a nested call on the same gateway consumes a second slot.
+The default capacity is this unit's calibration, not a paper
+number. Adversarial evidence (`tests/test_backpressure.py`): a
+capacity-5 queue flooded with 20 requests and no draining queues
+exactly 5, explicitly rejects 15, passes 0 unexamined, while the
+naive timeout-default counter-model passes the overflow unexamined;
+the reconciliation invariant is property-tested over interleaved
+submit/drain/admit/complete sequences.
+
 ## Payload Taxonomy
 
 ### Shell Injection (`shell_injection`)

@@ -13,6 +13,7 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import cast
 
+from .backpressure import GuardTimeoutError
 from .calibration import (
     CalibrationCase,
     CalibrationPolicy,
@@ -1113,6 +1114,7 @@ def _handle_gateway_line(session: _GatewaySession, line: str) -> None:
         IdempotencyError,
         InboundScanBlockedError,
         InboundScanEscalationError,
+        GuardTimeoutError,
     ) as e:
         # Identity denials (rat #70) print the same denied line as trust
         # denials, with the audit delta carrying the identity_denied /
@@ -1121,7 +1123,9 @@ def _handle_gateway_line(session: _GatewaySession, line: str) -> None:
         # denials (rat #75, round-1 fix-forward) print the same line:
         # the gateway records the CONCEALMENT_SCAN event before raising,
         # so the audit delta carries the trip — an enforce-mode trip
-        # must deny one call, not end the session.
+        # must deny one call, not end the session. A guard timeout
+        # (rat #106) prints the same denied line: block-with-signal,
+        # never a result the harness could mistake for passage.
         print(
             json.dumps(
                 {
@@ -1189,6 +1193,29 @@ def _handle_gateway_line(session: _GatewaySession, line: str) -> None:
                     "tool": log_tool,
                     "fallback": True,
                     "error_code": intake_fail.intake_error_code,
+                    "problem": result.get("problem"),
+                    "result": result,
+                    "audit": audit_delta,
+                }
+            )
+        )
+        return
+    saturation = next(
+        (event for event in audit_events if event.kind is AuditKind.INTAKE_SATURATION),
+        None,
+    )
+    if saturation is not None:
+        # Bounded intake (rat #106): an overflow refusal is not a
+        # result and not a verdict. The line carries the explicit
+        # top-level marker plus the stable code, so a consumer need
+        # not parse the result body to tell saturation from a tool
+        # result; the structured rejection stays in "result".
+        print(
+            json.dumps(
+                {
+                    "tool": log_tool,
+                    "rejected_overflow": True,
+                    "error_code": "REJECTED_OVERFLOW",
                     "problem": result.get("problem"),
                     "result": result,
                     "audit": audit_delta,

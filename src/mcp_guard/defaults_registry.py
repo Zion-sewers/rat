@@ -2600,7 +2600,7 @@ DEFAULTS: list[Default] = [
     ),
     # --- gateway.py identity seam (rat #70) ------------------------------
     Default(
-        id="gateway:Gateway.call_tool:except:ScopeExpiredError",
+        id="gateway:Gateway._call_tool_examined:except:ScopeExpiredError",
         kind="except-path",
         value="ScopeExpiredError",
         rationale=(
@@ -2611,7 +2611,7 @@ DEFAULTS: list[Default] = [
         location="src/mcp_guard/gateway.py",
     ),
     Default(
-        id="gateway:Gateway.call_tool:except:ScopeDeniedError",
+        id="gateway:Gateway._call_tool_examined:except:ScopeDeniedError",
         kind="except-path",
         value="ScopeDeniedError",
         rationale=(
@@ -2623,7 +2623,7 @@ DEFAULTS: list[Default] = [
         location="src/mcp_guard/gateway.py",
     ),
     Default(
-        id="gateway:Gateway.call_tool:except:CredentialError",
+        id="gateway:Gateway._call_tool_examined:except:CredentialError",
         kind="except-path",
         value="CredentialError",
         rationale=(
@@ -2660,17 +2660,19 @@ DEFAULTS: list[Default] = [
         location="src/mcp_guard/cli.py",
     ),
     Default(
-        id="cli:_handle_gateway_line:except:(TrustDeniedError, EscalationRequiredError, IdentityError, ConcealmentBlockedError, SideTaskDeniedError, IdempotencyError, InboundScanBlockedError, InboundScanEscalationError)",
+        id="cli:_handle_gateway_line:except:(TrustDeniedError, EscalationRequiredError, IdentityError, ConcealmentBlockedError, SideTaskDeniedError, IdempotencyError, InboundScanBlockedError, InboundScanEscalationError, GuardTimeoutError)",
         kind="except-path",
-        value="(TrustDeniedError, EscalationRequiredError, IdentityError, ConcealmentBlockedError, SideTaskDeniedError, IdempotencyError, InboundScanBlockedError, InboundScanEscalationError)",
+        value="(TrustDeniedError, EscalationRequiredError, IdentityError, ConcealmentBlockedError, SideTaskDeniedError, IdempotencyError, InboundScanBlockedError, InboundScanEscalationError, GuardTimeoutError)",
         rationale=(
             "An identity-denied call prints the same denied line (with "
             "the audit delta carrying the identity event) as a trust "
             "denial, a concealment-denied call prints the same line "
             "with the concealment_scan event, and an idempotency or "
             "inbound-scan refusal (rat #83) prints the same line with "
-            "its RFC 9457 problem: a refused call is a per-request "
-            "denial, never a dead session."
+            "its RFC 9457 problem, and a guard timeout (rat #106) "
+            "prints the same denied line as block-with-signal, never "
+            "a result: a refused call is a per-request denial, never "
+            "a dead session and never unexamined passage."
         ),
         location="src/mcp_guard/cli.py",
     ),
@@ -3756,7 +3758,7 @@ DEFAULTS: list[Default] = [
         location="src/mcp_guard/cli.py",
     ),
     Default(
-        id="gateway:Gateway.call_tool:except:Exception",
+        id="gateway:Gateway._call_tool_examined:except:Exception",
         kind="except-path",
         value="Exception",
         rationale=(
@@ -3769,7 +3771,7 @@ DEFAULTS: list[Default] = [
         location="src/mcp_guard/gateway.py",
     ),
     Default(
-        id="gateway:Gateway.call_tool:except:IdempotencyError",
+        id="gateway:Gateway._call_tool_examined:except:IdempotencyError",
         kind="except-path",
         value="IdempotencyError",
         rationale=(
@@ -3860,6 +3862,53 @@ DEFAULTS: list[Default] = [
             "every other state is left untouched."
         ),
         location="src/mcp_guard/idempotency.py",
+    ),
+    # --- backpressure.py + gateway admission (rat #106) -------------------
+    Default(
+        id="backpressure:BackpressurePolicy.from_mapping:capacity",
+        kind="dict-fallback",
+        value="_DEFAULT_CAPACITY",
+        rationale=(
+            "A backpressure policy without 'capacity' takes the "
+            "shipped intake bound (32 in flight). Omission never "
+            "means unbounded: saturation refuses explicitly instead "
+            "of queueing requests into a caller timeout."
+        ),
+        location="src/mcp_guard/backpressure.py",
+    ),
+    Default(
+        id="gateway:GatewayPolicy.from_mapping:backpressure",
+        kind="dict-fallback",
+        value="{}",
+        rationale=(
+            "A policy file may omit 'backpressure': the shipped "
+            "bound applies. No policy file can declare an unbounded "
+            "intake; admission beyond capacity is REJECTED_OVERFLOW, "
+            "never unexamined passage."
+        ),
+        location="src/mcp_guard/gateway.py",
+    ),
+    Default(
+        id="gateway:Gateway._call_tool_examined:param:caller_trust",
+        kind="param-default",
+        value="TrustLevel.LOW",
+        rationale=(
+            "Same least-privilege default as the public call_tool "
+            "wrapper that admits the call: an undeclared caller is "
+            "LOW, never root, on every entry path."
+        ),
+        location="src/mcp_guard/gateway.py",
+    ),
+    Default(
+        id="gateway:Gateway._call_tool_examined:param:input_trust",
+        kind="param-default",
+        value="InputTrust.UNTRUSTED",
+        rationale=(
+            "Same fail-closed provenance default as the public "
+            "call_tool wrapper: undeclared input origin is "
+            "UNTRUSTED, so escalation needs an explicit claim."
+        ),
+        location="src/mcp_guard/gateway.py",
     ),
     # --- safety_outcomes.py + cli safety-eval (rat #85) -------------------
     Default(
