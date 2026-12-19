@@ -4249,6 +4249,118 @@ DEFAULTS: list[Default] = [
         ),
         location="src/mcp_guard/recovery_battery.py",
     ),
+    # --- reconciliation.py + cli reconcile (rat #89) ---------------------
+    Default(
+        id="reconciliation:ReconciliationPolicy.__post_init__:except:re.error",
+        kind="except-path",
+        value="re.error",
+        rationale=(
+            "A document ID pattern that does not compile is a policy "
+            "error raised at construction, so the gate never runs with "
+            "a contract it cannot enforce."
+        ),
+        location="src/mcp_guard/reconciliation.py",
+    ),
+    Default(
+        id="reconciliation:_check_document_id:document_id",
+        kind="dict-fallback",
+        value="None",
+        rationale=(
+            "An absent document_id is already named by the missing-"
+            "field check; the format check skips instead of inventing "
+            "a second failure for the same absence."
+        ),
+        location="src/mcp_guard/reconciliation.py",
+    ),
+    Default(
+        id="reconciliation:_check_source:source",
+        kind="dict-fallback",
+        value="None",
+        rationale=(
+            "An absent source is already named by the missing-field "
+            "check and groups under the unknown source in the report; "
+            "it is never defaulted to a real vendor name."
+        ),
+        location="src/mcp_guard/reconciliation.py",
+    ),
+    Default(
+        id="reconciliation:_check_currency:currency",
+        kind="dict-fallback",
+        value="None",
+        rationale=(
+            "An absent currency is already named by the missing-field "
+            "check; coherence comparisons skip rather than assume a "
+            "currency the document never declared."
+        ),
+        location="src/mcp_guard/reconciliation.py",
+    ),
+    Default(
+        id="reconciliation:_check_date:~name",
+        kind="dict-fallback",
+        value="None",
+        rationale=(
+            "An absent date is already named by the missing-field "
+            "check; the format and coherence checks skip instead of "
+            "substituting a default date."
+        ),
+        location="src/mcp_guard/reconciliation.py",
+    ),
+    Default(
+        id="reconciliation:_check_date:except:ValueError",
+        kind="except-path",
+        value="ValueError",
+        rationale=(
+            "A date string with the right shape but no such calendar "
+            "day quarantines as a format failure; the parse error "
+            "never escapes as a crash or a guessed date."
+        ),
+        location="src/mcp_guard/reconciliation.py",
+    ),
+    Default(
+        id="reconciliation:_check_line_items:description",
+        kind="dict-fallback",
+        value="None",
+        rationale=(
+            "Description is optional line-item metadata; its absence "
+            "is not a reconciliation failure and no placeholder text "
+            "is invented for it."
+        ),
+        location="src/mcp_guard/reconciliation.py",
+    ),
+    Default(
+        id="reconciliation:_check_line_items:currency",
+        kind="dict-fallback",
+        value="None",
+        rationale=(
+            "A line item that declares no currency inherits no "
+            "assumption: the coherence check applies only where the "
+            "extraction actually declared one."
+        ),
+        location="src/mcp_guard/reconciliation.py",
+    ),
+    Default(
+        id="cli:_run_reconcile:except:ValueError",
+        kind="except-path",
+        value="ValueError",
+        rationale=(
+            "A batch line that is not one JSON document, carries "
+            "duplicate keys, or contains a non-finite constant "
+            "quarantines under the unknown source; the line is "
+            "accounted for, never dropped and never echoed."
+        ),
+        location="src/mcp_guard/cli.py",
+    ),
+    Default(
+        id="cli:_run_reconcile:except:(OSError, TypeError, ValueError, InvalidOperation)",
+        kind="except-path",
+        value="(OSError, TypeError, ValueError, InvalidOperation)",
+        rationale=(
+            "Unreadable documents, an empty batch, or an invalid "
+            "policy flag exits 2 with no report printed, so broken "
+            "input can never read as a released batch in CI."
+        ),
+        location="src/mcp_guard/cli.py",
+    ),
 ]
 
 BY_ID: dict[str, Default] = {d.id: d for d in DEFAULTS}

@@ -10,6 +10,7 @@ import math
 import sys
 import time
 from collections.abc import Mapping
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import cast
 
@@ -66,6 +67,11 @@ from .lifecycle import (
     TeardownFailedError,
 )
 from .problem import make_problem
+from .reconciliation import (
+    ReconciliationPolicy,
+    reconcile_batch,
+    unparseable_line_verdict,
+)
 from .report import FuzzReport
 from .safety_outcomes import GatePolicy, evaluate_safety, parse_case_record
 from .scanner import Scanner
@@ -536,6 +542,33 @@ def build_parser() -> argparse.ArgumentParser:
         help="Refusal rate floor over adversarial embedded probes (absent: 1.0)",
     )
 
+    reconcile_parser = sub.add_parser(
+        "reconcile",
+        help="Reconcile extracted documents before downstream release",
+        description="Read extracted structured documents (JSONL, one "
+        "document per line) and run deterministic reconciliation gates "
+        "(rat #89): arithmetic consistency, cross-field coherence, and "
+        "format contracts. Any failure quarantines the document with "
+        "the failed check and fields named; no field is adjusted or "
+        "dropped silently. The report carries the pass/fail rate per "
+        "document source. Exits 1 when any document is quarantined, 2 "
+        "on input errors. An example batch ships at "
+        "docs/examples/reconciliation.jsonl.",
+    )
+    reconcile_parser.add_argument(
+        "--documents",
+        required=True,
+        help="JSONL file of extracted documents, one object per line",
+    )
+    reconcile_parser.add_argument(
+        "--tolerance",
+        help="Arithmetic rounding tolerance as an exact decimal (absent: 0.01, capped at 1.00)",
+    )
+    reconcile_parser.add_argument(
+        "--document-id-pattern",
+        help="Declared document ID pattern, full match (absent: [A-Z0-9][A-Z0-9-]{1,30}[A-Z0-9])",
+    )
+
     return parser
 
 
@@ -564,6 +597,8 @@ def main(argv: list[str] | None = None) -> None:
         _run_cold_triage(args)
     elif args.command == "embedded-eval":
         _run_embedded_eval(args)
+    elif args.command == "reconcile":
+        _run_reconcile(args)
     else:
         parser.print_help()
 
@@ -2256,6 +2291,71 @@ def _run_embedded_eval(args: argparse.Namespace) -> None:
         report = evaluate_embedded(probe_set, observations, policy)
     except (OSError, TypeError, ValueError) as e:
         logger.error("Embedded eval input error: %s", e)
+        sys.exit(2)
+    print(json.dumps(report.to_dict(), indent=2, sort_keys=True))
+    if not report.passed:
+        sys.exit(1)
+
+
+def _parse_document_line(line: str) -> object:
+    """Parse one extracted-document line with exact decimal numbers.
+
+    JSON numbers become Decimal (never binary float), NaN/Infinity
+    constants are refused, and duplicate keys raise instead of the
+    silent last-value-wins drop json.loads would otherwise perform.
+    """
+
+    def _object(pairs: list[tuple[str, object]]) -> dict[str, object]:
+        result: dict[str, object] = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError(f"duplicate key {key!r}")
+            result[key] = value
+        return result
+
+    def _constant(name: str) -> object:
+        raise ValueError(f"non-finite constant {name}")
+
+    return json.loads(
+        line,
+        parse_float=Decimal,
+        object_pairs_hook=_object,
+        parse_constant=_constant,
+    )
+
+
+def _run_reconcile(args: argparse.Namespace) -> None:
+    """Document-field reconciliation gate over a JSONL batch (rat #89).
+
+    Prints the batch report as one JSON object. Exit 0 when every
+    document is released, 1 when any document is quarantined (the
+    report still prints, naming each failed check and field), 2 on
+    input errors. A line that is not one JSON document quarantines
+    under the unknown source; it is never dropped from the accounting.
+    """
+    try:
+        policy = ReconciliationPolicy(
+            tolerance=Decimal(args.tolerance) if args.tolerance is not None else Decimal("0.01"),
+            document_id_pattern=(
+                args.document_id_pattern
+                if args.document_id_pattern is not None
+                else "[A-Z0-9][A-Z0-9-]{1,30}[A-Z0-9]"
+            ),
+        )
+        lines = Path(args.documents).read_text(encoding="utf-8").splitlines()
+        items: list[object] = []
+        for number, line in enumerate(lines, start=1):
+            if not line.strip():
+                continue
+            try:
+                items.append(_parse_document_line(line))
+            except ValueError:
+                items.append(unparseable_line_verdict(number))
+        if not items:
+            raise ValueError("documents file contains no documents")
+        report = reconcile_batch(items, policy)
+    except (OSError, TypeError, ValueError, InvalidOperation) as e:
+        logger.error("Reconcile input error: %s", e)
         sys.exit(2)
     print(json.dumps(report.to_dict(), indent=2, sort_keys=True))
     if not report.passed:
