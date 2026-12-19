@@ -76,6 +76,8 @@ Deliberate boundaries (not hidden):
 
 from __future__ import annotations
 
+import re
+from collections.abc import Sequence
 from dataclasses import dataclass
 from enum import Enum
 from typing import TYPE_CHECKING
@@ -91,6 +93,8 @@ __all__ = [
     "InputTrust",
     "SecondApproval",
     "evaluate_rule_of_two",
+    "redact_command_args",
+    "redact_command_text",
     "scrub_for_output",
 ]
 
@@ -230,3 +234,160 @@ def scrub_for_output(value: object, tokenizer: PiiTokenizer) -> object:
     """
     scrubbed, _applied = tokenizer.tokenize_value(value)
     return scrubbed
+
+
+# --- Command-line secret redaction (rat #135) -------------------------------
+#
+# The PII tokenizer above only catches known secret SHAPES (sk-..., AKIA...,
+# ghp_...). An arbitrary credential passed as a server argument
+# (``--api-key <value>``, ``API_TOKEN=<value>``) has no shape, so it survived
+# into the stderr startup log and every report format. The redactors below
+# are name-driven instead: when an argument NAME says the value is a secret,
+# the value is replaced regardless of shape. Names are matched by segment so
+# ``--token-count`` and ``TOKEN_COUNT=`` (a count, not a credential) stay
+# readable, while ``--access-token`` and ``MY_API_KEY=`` do not.
+
+REDACTED = "<redacted>"
+
+# Segments that mark a secret wherever they appear in a name
+# (``client-secret``, ``SECRET_VALUE``, ``db-password``).
+_STRONG_SECRET_SEGMENTS = frozenset(
+    {"secret", "password", "passwd", "credential", "credentials"}
+)
+# Segments that mark a secret only as the final segment
+# (``api-key``, ``access-token``), so ``--key-file`` (a path) and
+# ``--token-count`` (a number) are not over-redacted.
+_FINAL_SECRET_SEGMENTS = frozenset({"key", "token", "auth", "cookie", "session"})
+# Joined single-segment names with no separator to split on.
+_JOINED_SECRET_NAMES = frozenset(
+    {"apikey", "accesstoken", "authtoken", "refreshtoken", "bearer"}
+)
+# Flags whose value is an HTTP header line; the header NAME inside the
+# value decides (``Authorization: ...``, ``X-Api-Key: ...``).
+_HEADER_FLAGS = frozenset({"-h", "--header"})
+
+# Known secret shapes, for values with no telling name around them.
+_SECRET_SHAPE = re.compile(
+    r"sk[-][A-Za-z0-9_-]{16,}"
+    r"|AKIA[0-9A-Z]{16}"
+    r"|gh[pousr]_[A-Za-z0-9]{20,}"
+    r"|github[_]pat[_][A-Za-z0-9_]{20,}"
+    r"|xox[baprs][-][A-Za-z0-9-]{10,}"
+    r"|glpat[-][A-Za-z0-9_-]{16,}"
+    r"|AIza[A-Za-z0-9_-]{30,}"
+    r"|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"
+)
+# scheme://userinfo@host -- the userinfo may itself be a token.
+_URL_USERINFO = re.compile(r"(://)[^/@\s]+@")
+# Authorization scheme values anywhere in a token.
+_AUTH_SCHEME = re.compile(r"\b(Bearer|Basic)\s+\S+", re.IGNORECASE)
+# NAME=value at the start of a token (env-style assignment).
+_ASSIGNMENT = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)=(.*)$", re.DOTALL)
+# Header-Name: value at the start of a token.
+_HEADER_LINE = re.compile(r"^([A-Za-z][A-Za-z0-9-]*):\s*(.*)$", re.DOTALL)
+
+
+def _name_is_secret(name: str) -> bool:
+    """Does this flag/env/header name say its value is a credential?"""
+    lowered = name.strip().lstrip("-").lower()
+    if lowered in _JOINED_SECRET_NAMES:
+        return True
+    segments = [seg for seg in re.split(r"[-_]", lowered) if seg]
+    if not segments:
+        return False
+    if any(seg in _STRONG_SECRET_SEGMENTS for seg in segments):
+        return True
+    return segments[-1] in _FINAL_SECRET_SEGMENTS
+
+
+def _redact_token_text(token: str) -> str:
+    """Redact secret material inside one argument token.
+
+    Covers env-style assignments (``API_KEY=<value>``), sensitive header
+    lines (``X-Api-Key: <value>``), URL userinfo, Bearer/Basic values,
+    and known secret shapes. Anything else passes through unchanged, so
+    provenance still identifies the target.
+    """
+    assignment = _ASSIGNMENT.match(token)
+    if assignment and _name_is_secret(assignment.group(1)):
+        return f"{assignment.group(1)}={REDACTED}"
+    header = _HEADER_LINE.match(token)
+    if header and _name_is_secret(header.group(1)):
+        return f"{header.group(1)}: {REDACTED}"
+    token = _URL_USERINFO.sub(rf"\g<1>{REDACTED}@", token)
+    token = _AUTH_SCHEME.sub(rf"\g<1> {REDACTED}", token)
+    return _SECRET_SHAPE.sub(REDACTED, token)
+
+
+def redact_command_args(argv: Sequence[str]) -> list[str]:
+    """Redact secret-bearing values from an argv list (rat #135).
+
+    Name-driven: a flag whose name marks a secret (``--api-key``,
+    ``--token``, ``--password``, ``--client-secret`` ...) has its value
+    replaced, in both ``--flag value`` and ``--flag=value`` forms. The
+    value is replaced even when it looks like another flag: failing
+    closed costs one provenance token, failing open leaks a credential.
+    A quoted value that spans tokens in a joined command string keeps
+    redacting until its closing quote. Header flags (``-H``/``--header``)
+    redact only when the header name is sensitive. Every other token
+    passes through ``_redact_token_text``.
+    """
+    redacted: list[str] = []
+    expect_secret = False
+    expect_header = False
+    open_quote = ""
+    for token in argv:
+        if open_quote:
+            redacted.append(REDACTED)
+            if token.endswith(open_quote):
+                open_quote = ""
+            continue
+        if expect_secret:
+            redacted.append(REDACTED)
+            expect_secret = False
+            if len(token) > 1 and token[0] in "\"'":
+                if not token.endswith(token[0]):
+                    open_quote = token[0]
+            continue
+        if expect_header:
+            redacted.append(_redact_token_text(token))
+            expect_header = False
+            continue
+        if token.lower() in ("bearer", "basic"):
+            redacted.append(token)
+            expect_secret = True
+            continue
+        if token.startswith("-") and token not in ("-", "--"):
+            flag, eq, _value = token.partition("=")
+            if eq and _name_is_secret(flag):
+                redacted.append(f"{flag}={REDACTED}")
+                continue
+            if not eq and _name_is_secret(token):
+                redacted.append(token)
+                expect_secret = True
+                continue
+            if not eq and token.lower() in _HEADER_FLAGS:
+                redacted.append(token)
+                expect_header = True
+                continue
+            if eq and flag.lower() in _HEADER_FLAGS:
+                redacted.append(f"{flag}={_redact_token_text(_value)}")
+                continue
+        redacted.append(_redact_token_text(token))
+    return redacted
+
+
+def redact_command_text(command: str) -> str:
+    """Redact secrets from a joined command string (rat #135).
+
+    The report boundary holds the command as one string, so token
+    boundaries come from whitespace; spacing is preserved exactly and
+    non-secret arguments stay readable for provenance. A secret value
+    containing spaces is only partially recoverable from a joined
+    string, which is why the CLI log path redacts at argv level; this
+    is the defense-in-depth pass for every report emit.
+    """
+    parts = re.split(r"(\s+)", command)
+    tokens = [part for part in parts if part and not part.isspace()]
+    redacted = iter(redact_command_args(tokens))
+    return "".join(part if part.isspace() else next(redacted) for part in parts if part)
