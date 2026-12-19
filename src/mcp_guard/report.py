@@ -340,9 +340,7 @@ class FuzzReport:
         ]
         # Rat #135: name-driven secret redaction first (an arbitrary
         # --api-key value has no PII shape), then the PII tokenizer.
-        server_command = str(
-            scrub_for_output(redact_command_text(self.server_command), tokenizer)
-        )
+        server_command = str(scrub_for_output(redact_command_text(self.server_command), tokenizer))
         verdict_reason = str(scrub_for_output(self.verdict_reason, tokenizer))
         request_ids = [r.request_id for r in results if r.request_id is not None]
         return results, server_command, verdict_reason, request_ids
