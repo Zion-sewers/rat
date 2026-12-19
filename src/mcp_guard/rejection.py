@@ -56,8 +56,9 @@ Boundaries, stated plainly:
   refusal, because those words in the output are the template's, not
   the evidence's. The whole evidence string is always checked, so a
   verbatim trigger phrase is a leak even when its individual words
-  are template vocabulary. A distinctive evidence token that equals
-  the rule id still fails closed.
+  are template vocabulary. Evidence that merely names the rule id or
+  category is likewise not a leak: the output carries those by
+  design.
 - Rule ids are closed-shape UPPER_SNAKE codes, matching the problem
   codes the gateway already emits, so a rule id cannot itself be a
   free-text channel for evidence.
@@ -231,6 +232,11 @@ class RejectionResponse:
             raise TypeError("category must be a PolicyCategory")
         if not isinstance(self.message, str) or not self.message.strip():
             raise ValueError("message must be a non-empty string")
+        if self.message != _render(self.rule_id, self.category):
+            raise RejectionContractError(
+                "rejection message is not the contract template",
+                (RejectionViolation.INTERNAL_DETAIL,),
+            )
         check = check_rejection(self.message, self.rule_id, self.category)
         if not check.clean:
             raise RejectionContractError(
@@ -273,17 +279,29 @@ def _normalize(text: str) -> str:
     return "".join(ch for ch in folded if ch.isalnum())
 
 
-def _evidence_needles(evidence: tuple[str, ...]) -> tuple[str, ...]:
+def _evidence_needles(
+    evidence: tuple[str, ...], rule_id: str, category: PolicyCategory
+) -> tuple[str, ...]:
     """Normalized forms that must not appear: each string whole, and
-    each significant token, so a leaked fragment is still a leak."""
+    each significant token, so a leaked fragment is still a leak.
+
+    Needles contained in the rule id or category phrase are dropped:
+    the output carries those by design, so ordinary evidence naming
+    the rule ("trust denied" under TRUST_DENIED) is not a leak.
+    """
+    by_design = (_normalize(rule_id), _normalize(category.phrase))
     needles: list[str] = []
     for item in evidence:
         whole = _normalize(item)
-        if len(whole) >= _MIN_EVIDENCE_LEN:
+        if len(whole) >= _MIN_EVIDENCE_LEN and not any(whole in span for span in by_design):
             needles.append(whole)
         folded = unicodedata.normalize("NFKC", item).casefold()
         for token in re.findall(r"[^\W_]+", folded):
-            if len(token) >= _MIN_EVIDENCE_LEN and token not in _TEMPLATE_VOCABULARY:
+            if (
+                len(token) >= _MIN_EVIDENCE_LEN
+                and token not in _TEMPLATE_VOCABULARY
+                and not any(token in span for span in by_design)
+            ):
                 needles.append(token)
     return tuple(dict.fromkeys(needles))
 
@@ -319,12 +337,21 @@ def check_rejection(
     if category.phrase not in text.casefold():
         violations.append(RejectionViolation.MISSING_POLICY_CATEGORY)
     normalized = _normalize(text)
-    if any(needle in normalized for needle in _evidence_needles(evidence)):
+    if any(needle in normalized for needle in _evidence_needles(evidence, rule_id, category)):
         violations.append(RejectionViolation.EVIDENCE_LEAK)
     if _INTERNAL_DETAIL.search(text):
         violations.append(RejectionViolation.INTERNAL_DETAIL)
     found = tuple(violations)
     return RejectionCheck(violations=found, disposition=_disposition_for(found))
+
+
+def _render(rule_id: str, category: PolicyCategory) -> str:
+    """The fixed template: rule id and category phrase, nothing else."""
+    return (
+        f"This request was blocked under the {category.phrase} "
+        f"(rule {rule_id}). The blocked content is not included in "
+        "this response."
+    )
 
 
 def reject(
@@ -345,11 +372,7 @@ def reject(
     if not isinstance(category, PolicyCategory):
         raise TypeError("category must be a PolicyCategory")
     _validate_evidence(evidence)
-    message = (
-        f"This request was blocked under the {category.phrase} "
-        f"(rule {rule_id}). The blocked content is not included in "
-        "this response."
-    )
+    message = _render(rule_id, category)
     check = check_rejection(message, rule_id, category, evidence)
     if RejectionViolation.EVIDENCE_LEAK in check.violations:
         logger.warning(

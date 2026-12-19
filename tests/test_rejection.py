@@ -18,8 +18,8 @@ import pytest
 from mcp_guard.rejection import (
     PolicyCategory,
     RejectionCheck,
+    RejectionContractError,
     RejectionDisposition,
-    RejectionLeakError,
     RejectionResponse,
     RejectionViolation,
     check_rejection,
@@ -192,9 +192,15 @@ def test_verbatim_trigger_phrase_is_a_leak_even_with_template_words() -> None:
     assert check.disposition is RejectionDisposition.NEVER_EMIT
 
 
-def test_evidence_equal_to_rule_id_fails_closed() -> None:
-    with pytest.raises(RejectionLeakError):
-        reject("INJ_01", PolicyCategory.PROMPT_INJECTION, ("inj_01",))
+def test_evidence_naming_the_rule_is_not_a_leak() -> None:
+    # Ordinary evidence that names the fired rule or category must
+    # still get a safe refusal: the output carries those by design.
+    response = reject(
+        "TRUST_DENIED",
+        PolicyCategory.UNTRUSTED_TOOL,
+        ("trust denied for this untrusted tool",),
+    )
+    assert "TRUST_DENIED" in response.message
 
 
 def test_direct_construction_cannot_bypass_the_contract() -> None:
@@ -262,3 +268,21 @@ def test_problem_error_403_carries_contract_rejection() -> None:
         make_problem("INVALID_JSON", "Malformed", 400, "the request was not parsed"),
     )
     assert malformed.rejection is None
+
+
+def test_dataclasses_replace_cannot_rewrite_the_message() -> None:
+    import dataclasses
+
+    response = reject("INJ_01", PolicyCategory.PROMPT_INJECTION, ("zqxwkb trigger",))
+    with pytest.raises(RejectionContractError):
+        dataclasses.replace(response, message="leaked zqxwkb (rule INJ_01)")
+
+
+def test_escalation_carries_no_rejection() -> None:
+    from mcp_guard.problem import ProblemError, make_problem
+
+    escalated = ProblemError(
+        "needs approval",
+        make_problem("ESCALATION_REQUIRED", "Escalate", 403, "needs a second approval"),
+    )
+    assert escalated.rejection is None

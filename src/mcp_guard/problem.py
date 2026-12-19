@@ -191,14 +191,14 @@ def parse_problem(data: Mapping[str, object]) -> ProblemDetails:
 def _rejection_category(code: str) -> PolicyCategory:
     """Policy category for a denial code (rat #92).
 
-    Scan and concealment blocks are prompt-injection class; trust,
-    identity, scope, and server denials are untrusted-tool class;
-    every other denial is a plain policy violation. The category is
+    Scan and concealment blocks are prompt-injection class; trust and
+    server denials are untrusted-tool class; identity, scope, and
+    side-task denials are plain policy violations. The category is
     derived from the code alone, never from caller content.
     """
     if code.startswith(("INBOUND_SCAN", "CONCEALMENT")):
         return PolicyCategory.PROMPT_INJECTION
-    if code.startswith(("TRUST", "IDENTITY", "SCOPE", "SERVER", "SIDE_TASK")):
+    if code.startswith(("TRUST", "SERVER")):
         return PolicyCategory.UNTRUSTED_TOOL
     return PolicyCategory.POLICY_VIOLATION
 
@@ -214,15 +214,18 @@ class ProblemError(Exception):
     contract response citing the problem code as the fired rule, so
     every block surface that serializes a denial can emit a refusal
     that cites its rule and leaks zero evidence. Non-denial errors
-    carry ``rejection = None``: a malformed request is not a policy
-    block and must not be dressed up as one.
+    and escalations carry ``rejection = None``: a malformed request
+    is not a policy block, and an escalated call may still proceed
+    with a second approval; neither must be dressed up as a block.
     """
 
     def __init__(self, message: str, problem: ProblemDetails) -> None:
         self.problem = problem
+        # Escalation is not a block: the call may proceed with a
+        # second approval, so it carries no rejection refusal.
         self.rejection: RejectionResponse | None = (
             reject(problem.code, _rejection_category(problem.code))
-            if problem.status == 403
+            if problem.status == 403 and "ESCALATION" not in problem.code
             else None
         )
         super().__init__(message)
