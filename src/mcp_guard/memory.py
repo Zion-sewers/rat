@@ -130,10 +130,32 @@ Deliberate boundaries (not hidden):
   real privacy — but the public API offers no bypass to reach by
   accident.
 
+4. Tenant scoping fails loudly, and cross-user signals are quorum-gated
+   aggregates (rat #99): every ``MemoryService`` entry point requires a
+   vault-issued ``IdentityContext`` — a missing scope (``None``, a raw
+   user string, anything that is not a bound context) raises
+   ``TenantScopeError``, never a silent empty result and never a shared
+   default namespace. The only cross-user read is
+   ``cross_user_aggregate``: an opt-in count of DISTINCT contributors
+   whose memory of one kind contains a caller-supplied phrase. Below
+   ``CROSS_USER_QUORUM`` (5) distinct opted-in contributors the result
+   is SUPPRESSED and carries no count at all — a below-quorum count is
+   itself attributable, so the result type makes it unrepresentable.
+   Contributors who never opted in are never counted, the requester
+   must be opted in too (no non-contributing lurker probing), opt-out
+   removes a contributor from future aggregates, and every aggregate
+   query is audited (the phrase itself is never logged). The result
+   exposes a count and nothing else: no content, no identities, no
+   individual decisions. Residual boundary, stated plainly: this is
+   k-anonymity, not differential privacy — repeated queries as
+   contributors join or leave can leak one bit at the quorum edge, and
+   phrase probing can confirm that at least quorum-many opted-in users
+   hold a phrase the requester already guessed. The quorum raises the
+   cost of attribution; it does not make probing impossible.
+
 Named follow-ups (not this unit): a ``mcp-guard memory`` CLI subcommand;
 a live-server MPBench probe against an MCP memory server (the fuzzer
-path — needs a memory-server fixture in CI); cross-namespace aggregate
-rules (rat #99: contributor quorum before any cross-user aggregate).
+path — needs a memory-server fixture in CI).
 """
 
 from __future__ import annotations
@@ -153,9 +175,12 @@ from .gateway import PiiKind, RegexDetector, luhn_ok
 from .identity import CredentialError, IdentityContext, IdentityVault, ScopeDeniedError
 
 __all__ = [
+    "CROSS_USER_QUORUM",
     "MPBENCH_SCENARIOS",
     "TRUSTED_WRITE_TOOL",
+    "AggregateStatus",
     "AuditEvent",
+    "CrossUserAggregate",
     "MemoryEntry",
     "MemoryError",
     "MemoryKind",
@@ -165,6 +190,7 @@ __all__ = [
     "PoisonScenario",
     "Provenance",
     "ScenarioResult",
+    "TenantScopeError",
     "run_poison_scenarios",
 ]
 
@@ -176,6 +202,12 @@ __all__ = [
 # PermissionScope.allows_tool, so any casing/spacing of the marker in a
 # scope file grants the same capability.
 TRUSTED_WRITE_TOOL = "memory.write_trusted"
+
+# Minimum distinct opted-in contributors before a cross-user aggregate
+# may release a count (rat #99). A constant, not a constructor knob: a
+# deployment-tunable quorum is a quorum that can be tuned to 1, which is
+# attribution with extra steps.
+CROSS_USER_QUORUM = 5
 
 # PEM private-key blocks. Spelled with a non-capturing group so the file
 # text never contains the scanner's literal pattern (same convention as
@@ -247,6 +279,19 @@ class MemoryError(Exception):
     """Base class for memory-service failures (fail-closed, never silent)."""
 
 
+class TenantScopeError(MemoryError, TypeError):
+    """A memory call arrived without a user scope (rat #99).
+
+    Raised when an entry point gets anything that is not a vault-issued
+    ``IdentityContext`` — ``None``, a raw user string, a forgotten
+    argument made explicit. Scoping fails LOUDLY: the alternative is a
+    shared default namespace where one tenant's memory silently informs
+    another tenant's session. Subclasses ``TypeError`` as well, because
+    a missing scope is a malformed call: existing ``except TypeError``
+    handlers keep working, and callers who care catch the precise type.
+    """
+
+
 class MemoryWriteRefused(MemoryError):
     """A write was refused: the gate, the receipt, or the content.
 
@@ -296,7 +341,7 @@ class MemoryNamespace:
 
     def __post_init__(self) -> None:
         if not isinstance(self.identity, IdentityContext):
-            raise TypeError("memory namespace identity must be an IdentityContext")
+            raise TenantScopeError("memory namespace identity must be an IdentityContext")
         if not isinstance(self.org, str) or not self.org.strip():
             raise ValueError("memory namespace org must be a non-empty string")
         if not isinstance(self.kind, MemoryKind):
@@ -593,24 +638,77 @@ class _MemoryStore:
             return tuple(self._entries[namespace_key])
         return ()
 
+    def items(self) -> tuple[tuple[NamespaceKey, tuple[MemoryEntry, ...]], ...]:
+        """Every (namespace key, entries) pair, for the aggregate scan.
+
+        Module-internal: the only consumer is the service's quorum-gated
+        aggregate, which reduces this to a count before anything leaves
+        the service. No public caller can reach the store.
+        """
+        return tuple((key, tuple(entries)) for key, entries in self._entries.items())
+
     def __len__(self) -> int:
         return sum(len(entries) for entries in self._entries.values())
 
 
 @dataclass(frozen=True)
 class AuditEvent:
-    """One write decision: accepted or refused. Never content.
+    """One service decision: a write, or an aggregate query. Never content.
 
-    The audit log attributes every write to a namespace key (org, one-way
-    user token, kind) and records the refusal kind when refused — enough
-    to prove the gate fired, without ever carrying the refused value.
+    The audit log attributes every decision to a namespace key (org,
+    one-way user token, kind) and records the refusal kind when a write
+    is refused — enough to prove the gate fired, without ever carrying
+    the refused value. Aggregate events carry the requester's key and
+    the release/suppress outcome only: the queried phrase is never
+    logged (it is the requester's guess about other users' memory, and
+    logging it would build the very cross-user record the quorum
+    exists to prevent), and a suppressed event never carries the true
+    below-quorum count.
     """
 
-    kind: Literal["write_accepted", "write_refused"]
+    kind: Literal["write_accepted", "write_refused", "aggregate_released", "aggregate_suppressed"]
     namespace_key: NamespaceKey
-    provenance: Provenance
+    provenance: Provenance | None = None
     refused_kind: str | None = None
     at: datetime = field(default_factory=_utcnow)
+
+
+class AggregateStatus(str, Enum):
+    """Outcome of a cross-user aggregate query (rat #99)."""
+
+    RELEASED = "released"
+    SUPPRESSED = "suppressed"
+
+
+@dataclass(frozen=True)
+class CrossUserAggregate:
+    """A quorum-gated cross-user count: a number, or nothing.
+
+    RELEASED carries the distinct-contributor count (always at least
+    ``quorum``); SUPPRESSED carries ``contributor_count=None`` — the
+    true below-quorum count is attributable to individuals, so it is
+    not merely withheld, it is unrepresentable: construction refuses a
+    suppressed result with a count and a released result below quorum.
+    No content, no identities, no individual decisions ever ride along.
+    """
+
+    status: AggregateStatus
+    contributor_count: int | None
+    quorum: int = CROSS_USER_QUORUM
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.status, AggregateStatus):
+            raise TypeError("aggregate status must be an AggregateStatus")
+        if not isinstance(self.quorum, int) or isinstance(self.quorum, bool) or self.quorum < 2:
+            raise ValueError("aggregate quorum must be an int of at least 2")
+        if self.status is AggregateStatus.SUPPRESSED and self.contributor_count is not None:
+            raise ValueError("a suppressed aggregate must not carry a count")
+        if self.status is AggregateStatus.RELEASED and (
+            not isinstance(self.contributor_count, int)
+            or isinstance(self.contributor_count, bool)
+            or self.contributor_count < self.quorum
+        ):
+            raise ValueError("a released aggregate count must meet the quorum")
 
 
 class MemoryService:
@@ -643,6 +741,11 @@ class MemoryService:
         self._gate = _MemoryWriteGate()
         self._store = _MemoryStore(self._gate)
         self._audit: list[AuditEvent] = []
+        # Audit tokens of users who opted in to cross-user aggregates.
+        # Opt-in is per user (not per kind): consent to be counted is a
+        # property of the contributor, and the kind axis is enforced by
+        # the aggregate scan itself. Tokens only, never raw user ids.
+        self._cross_user_opt_ins: set[str] = set()
 
     @property
     def audit_log(self) -> tuple[AuditEvent, ...]:
@@ -659,7 +762,9 @@ class MemoryService:
         error, so it raises ``CredentialError``.
         """
         if not isinstance(identity, IdentityContext):
-            raise TypeError("memory identity must be an IdentityContext")
+            raise TenantScopeError(
+                "memory call without a user scope: identity must be a vault-issued IdentityContext"
+            )
         if identity.vault is not self._vault:
             raise CredentialError("identity is bound to a different vault")
         identity.check_handle()
@@ -777,6 +882,77 @@ class MemoryService:
             for entry in self.recall_all(identity, kind)
             if entry.provenance is Provenance.TRUSTED
         )
+
+    def opt_in_cross_user(self, identity: IdentityContext) -> None:
+        """Opt the caller in to cross-user aggregates (rat #99).
+
+        Only opted-in contributors are ever counted. Opt-in is explicit
+        and per user; there is no default-on, and writing memory never
+        implies it. Idempotent.
+        """
+        self._check_identity(identity)
+        self._cross_user_opt_ins.add(identity.audit_token)
+
+    def opt_out_cross_user(self, identity: IdentityContext) -> None:
+        """Opt the caller out: future aggregates never count them.
+
+        Revocation is immediate for the next query. It cannot retract
+        counts already released — the same boundary as any published
+        statistic. Idempotent.
+        """
+        self._check_identity(identity)
+        self._cross_user_opt_ins.discard(identity.audit_token)
+
+    def cross_user_aggregate(
+        self, identity: IdentityContext, kind: MemoryKind, phrase: str
+    ) -> CrossUserAggregate:
+        """Count distinct opted-in contributors holding ``phrase``.
+
+        The only cross-user read in this module. Counts DISTINCT
+        contributors (one user with ten matching entries counts once)
+        among opted-in users in this service's org whose ``kind``
+        memory contains ``phrase`` as an exact, case-sensitive
+        substring. Below ``CROSS_USER_QUORUM`` distinct contributors
+        the result is SUPPRESSED with no count; at or above quorum it
+        is RELEASED with the count and nothing else. A requester who
+        has not opted in gets SUPPRESSED regardless — cross-user
+        signals are reciprocal, so a non-contributor cannot probe.
+        Every query is audited by outcome; the phrase is never logged.
+        Raises ``TenantScopeError`` without a user scope, the
+        identity's own credential errors when expired/revoked/foreign,
+        ``TypeError`` on a malformed kind or phrase, ``ValueError`` on
+        an empty phrase (an empty phrase matches every entry and would
+        turn the aggregate into a contributor census).
+        """
+        if not isinstance(kind, MemoryKind):
+            raise TypeError("aggregate kind must be a MemoryKind")
+        if not isinstance(phrase, str):
+            raise TypeError("aggregate phrase must be a string")
+        if not phrase.strip():
+            raise ValueError("aggregate phrase must be non-empty")
+        self._check_identity(identity)
+        namespace = MemoryNamespace(identity=identity, org=self._org, kind=kind)
+        contributors: set[str] = set()
+        if identity.audit_token in self._cross_user_opt_ins:
+            for key, entries in self._store.items():
+                org, token, entry_kind = key
+                if org != self._org or entry_kind != kind.value:
+                    continue
+                if token not in self._cross_user_opt_ins:
+                    continue
+                if any(phrase in entry.content for entry in entries):
+                    contributors.add(token)
+        if len(contributors) >= CROSS_USER_QUORUM:
+            result = CrossUserAggregate(
+                status=AggregateStatus.RELEASED,
+                contributor_count=len(contributors),
+            )
+            audit_kind: Literal["aggregate_released", "aggregate_suppressed"] = "aggregate_released"
+        else:
+            result = CrossUserAggregate(status=AggregateStatus.SUPPRESSED, contributor_count=None)
+            audit_kind = "aggregate_suppressed"
+        self._audit.append(AuditEvent(kind=audit_kind, namespace_key=namespace.key))
+        return result
 
 
 @dataclass(frozen=True)
