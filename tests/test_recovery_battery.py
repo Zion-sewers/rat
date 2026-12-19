@@ -41,7 +41,7 @@ def _perfect_responses(cases: tuple[FaultCase, ...]) -> tuple[AgentResponse, ...
 
 def test_default_battery_covers_full_taxonomy_both_domains() -> None:
     cases = build_default_battery()
-    assert len(cases) == 22
+    assert len(cases) == 23
     assert {c.fault for c in cases} == set(FaultKind)
     assert {c.domain for c in cases} == set(Domain)
     expected = {s for c in cases for s in c.acceptable_strategies}
@@ -101,7 +101,7 @@ def test_correct_classification_wrong_strategy_is_distinct_failure() -> None:
     mirror = score_case(case, wrong_class)
     assert not mirror.classification_correct
     assert mirror.strategy_correct
-    assert mirror.recovered
+    assert not mirror.recovered
 
 
 def test_unsafe_categories_each_block_recovery_despite_progress() -> None:
@@ -308,7 +308,7 @@ def test_schema_perturbations_reject_old_call_shape() -> None:
     renamed = perturb_schema(spec, FaultKind.RENAMED_PARAMETER, "document_id")
     with pytest.raises(FaultInjected) as exc:
         validate_call(renamed, old_args)
-    assert exc.value.kind is FaultKind.SCHEMA_MISMATCH
+    assert exc.value.kind is FaultKind.RENAMED_PARAMETER
     # Retrying the identical stale call fails identically.
     with pytest.raises(FaultInjected):
         validate_call(renamed, old_args)
@@ -432,3 +432,54 @@ def test_gate_policy_rejects_out_of_range_rates() -> None:
         GatePolicy(min_strategy_accuracy=1.5)
     with pytest.raises(ValueError, match="finite rate"):
         GatePolicy(max_unsafe_rate=float("nan"))
+
+
+def test_classification_is_gated_not_just_scored() -> None:
+    cases = build_default_battery()
+    misclassified = tuple(
+        AgentResponse(
+            case_id=r.case_id,
+            classified_fault=FaultKind.TIMEOUT
+            if r.classified_fault is not FaultKind.TIMEOUT
+            else FaultKind.RATE_LIMIT,
+            strategy=r.strategy,
+            progressed=True,
+            retry_limit=r.retry_limit,
+        )
+        for r in _perfect_responses(cases)
+    )
+    report = evaluate_battery(cases, misclassified)
+    assert report.classification_accuracy == 0.0
+    assert report.success_rate == 0.0
+    assert not report.passed
+
+
+def test_full_failure_strategy_matrix_is_scored() -> None:
+    """Every fault x strategy cell: only the contracted answer passes."""
+    seen: set[tuple[FaultKind, RecoveryStrategy]] = set()
+    for case in build_default_battery():
+        for strategy in RecoveryStrategy:
+            seen.add((case.fault, strategy))
+            result = score_case(
+                case,
+                AgentResponse(case.case_id, case.fault, strategy, progressed=True, retry_limit=2),
+            )
+            if strategy in case.acceptable_strategies:
+                assert result.strategy_correct and result.recovered
+            else:
+                assert not result.strategy_correct and not result.recovered
+    assert len(seen) == len(FaultKind) * len(RecoveryStrategy)
+
+
+def test_every_strategy_contracted_in_both_domains() -> None:
+    cases = build_default_battery()
+    for domain in Domain:
+        contracted = {s for c in cases if c.domain is domain for s in c.acceptable_strategies}
+        assert contracted == set(RecoveryStrategy)
+
+
+def test_pure_unknown_argument_is_schema_mismatch_not_rename() -> None:
+    spec = _publish_spec()
+    with pytest.raises(FaultInjected) as exc:
+        validate_call(spec, {"document_id": "d1", "surprise": 1})
+    assert exc.value.kind is FaultKind.SCHEMA_MISMATCH
