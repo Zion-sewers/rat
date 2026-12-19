@@ -1,0 +1,22 @@
+{
+  "policy": {
+    "primary": {"name": "primary", "boundary": "docs", "capacity": 1},
+    "fallbacks": [
+      {"name": "fallback", "boundary": "docs", "capacity": 2},
+      {"name": "foreign", "boundary": "travel", "capacity": 10}
+    ],
+    "contract": {
+      "required_fields": ["title", "body"],
+      "max_payload_chars": 200,
+      "allowed_formats": ["markdown", "text"]
+    },
+    "saturation_threshold": 0.5,
+    "saturation_min_samples": 2
+  },
+  "items": [
+    {"item_id": "doc-1", "boundary": "docs", "payload": "first", "fields": ["title", "body"], "format": "markdown"},
+    {"item_id": "doc-2", "boundary": "docs", "payload": "second", "fields": ["title", "body"], "format": "markdown"},
+    {"item_id": "doc-3", "boundary": "docs", "payload": "third", "fields": ["title", "body"], "format": "text"},
+    {"item_id": "doc-4", "boundary": "docs", "payload": "fourth", "fields": ["title", "body"], "format": "markdown"}
+  ]
+}

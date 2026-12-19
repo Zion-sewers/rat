@@ -32,12 +32,25 @@ Four enforcement points, all deterministic, no model judge:
    been crossed. The same rule applies to the primary: a primary
    outside the item boundary blocks instead of serving.
 4. Saturation signal. The report carries the pressure rate
-   (rerouted + dropped + blocked over contract-valid items) and
-   fires ``saturation_signal`` once the rate reaches the policy
-   threshold over at least the policy minimum sample. A
-   ``RerouteMonitor`` accumulates reports over time so a sustained
-   spike fires even when each single batch is below the minimum
-   sample. The guard reports saturation; it does not just log it.
+   (rerouted + dropped + blocked over contract-valid items), the
+   loss rate (dropped + blocked only, so a fallback absorbing load
+   as designed is distinguishable from work being lost), and the
+   names of experts sitting at capacity. ``saturation_signal``
+   fires once the pressure rate reaches the policy threshold over
+   at least the policy minimum sample. A ``RerouteMonitor`` keeps
+   a sliding window of recent reports, so a spike fires on recent
+   behavior instead of being diluted by a long calm history, and
+   a sustained spike fires even when each single batch is below
+   the minimum sample. The guard reports saturation; it does not
+   just log it.
+
+Runnable surface: ``python -m mcp_guard.reroute_audit <batch.json>``
+reads one declared batch (``{"policy": ..., "items": [...]}``, see
+``docs/examples/reroute-batch.json``), prints the audit report as
+JSON, and exits 0 when the batch is clean, 1 when the gate fails
+(saturation signal, or any dropped or blocked item), and 2 on
+input errors. The same report is available in code via
+``report_to_dict``.
 
 Boundaries, stated plainly:
 - This module routes a declared batch against declared capacities.
@@ -53,14 +66,23 @@ Boundaries, stated plainly:
   do not judge payload content.
 - The saturation threshold and minimum sample are this unit's
   calibration, supplied by the policy, not chapter numbers.
+- A report handed to the monitor is validated for internal
+  consistency (counts reconcile with events and loads), but the
+  monitor cannot tell a fabricated consistent report, or the same
+  report observed twice, from two real batches. The caller owns
+  feeding each batch once.
 """
 
 from __future__ import annotations
 
+import json
 import math
+import sys
+from collections import deque
 from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import Enum
+from pathlib import Path
 
 __all__ = [
     "AuditReport",
@@ -73,10 +95,13 @@ __all__ = [
     "RoutingPolicy",
     "WorkItem",
     "check_contract",
+    "main",
+    "parse_batch_record",
     "parse_expert_record",
     "parse_input_contract_record",
     "parse_routing_policy_record",
     "parse_work_item_record",
+    "report_to_dict",
     "route_batch",
 ]
 
@@ -213,6 +238,25 @@ class RouteEvent:
     violations: tuple[str, ...]
     detail: str
 
+    def __post_init__(self) -> None:
+        _require_name(self.item_id, "item_id")
+        if not isinstance(self.outcome, RouteOutcome):
+            raise ValueError("outcome must be a RouteOutcome")  # noqa: TRY004 - validation failures are ValueError by contract
+        if self.target_expert is not None:
+            _require_name(self.target_expert, "target_expert")
+        _require_name(self.boundary, "boundary")
+        _require_str_tuple(self.violations, "violations")
+        _require_name(self.detail, "detail")
+        served = self.outcome in (RouteOutcome.PRIMARY, RouteOutcome.REROUTED)
+        if served and self.target_expert is None:
+            raise ValueError("a served event must name its target expert")
+        if not served and self.target_expert is not None:
+            raise ValueError("an unserved event must not name a target expert")
+        if self.outcome is RouteOutcome.REJECTED_CONTRACT and not self.violations:
+            raise ValueError("a rejected event must name its violations")
+        if self.outcome is not RouteOutcome.REJECTED_CONTRACT and self.violations:
+            raise ValueError("only a rejected event carries violations")
+
 
 @dataclass(frozen=True)
 class ExpertLoad:
@@ -223,10 +267,24 @@ class ExpertLoad:
     capacity: int
     assigned: int
 
+    def __post_init__(self) -> None:
+        _require_name(self.name, "expert name")
+        _require_name(self.boundary, "expert boundary")
+        _require_int(self.capacity, "capacity", 0)
+        _require_int(self.assigned, "assigned", 0)
+        if self.assigned > self.capacity:
+            raise ValueError("assigned must not exceed capacity")
+
 
 @dataclass(frozen=True)
 class AuditReport:
-    """Reconciled counts, the event list, and the saturation signal."""
+    """Reconciled counts, the event list, and the saturation signal.
+
+    Construction validates internal consistency: counts must match
+    the events, loads must match the served count, and both rates
+    must match the counts. A fabricated report that does not
+    reconcile cannot be constructed.
+    """
 
     total: int
     primary_count: int
@@ -235,9 +293,77 @@ class AuditReport:
     blocked_count: int
     rejected_count: int
     pressure_rate: float
+    loss_rate: float
     saturation_signal: bool
+    saturated_experts: tuple[str, ...]
     events: tuple[RouteEvent, ...]
     expert_loads: tuple[ExpertLoad, ...]
+
+    def __post_init__(self) -> None:
+        for label, value in (
+            ("total", self.total),
+            ("primary_count", self.primary_count),
+            ("rerouted_count", self.rerouted_count),
+            ("dropped_count", self.dropped_count),
+            ("blocked_count", self.blocked_count),
+            ("rejected_count", self.rejected_count),
+        ):
+            _require_int(value, label, 0)
+        if not isinstance(self.saturation_signal, bool):
+            raise ValueError("saturation_signal must be a bool")  # noqa: TRY004 - validation failures are ValueError by contract
+        _require_str_tuple(self.saturated_experts, "saturated_experts")
+        if not isinstance(self.events, tuple) or not all(
+            isinstance(event, RouteEvent) for event in self.events
+        ):
+            raise ValueError("events must be a tuple of RouteEvent")
+        if not isinstance(self.expert_loads, tuple) or not all(
+            isinstance(load, ExpertLoad) for load in self.expert_loads
+        ):
+            raise ValueError("expert_loads must be a tuple of ExpertLoad")
+        if self.total != len(self.events):
+            raise ValueError("total must equal the number of events")
+        counted = (
+            self.primary_count
+            + self.rerouted_count
+            + self.dropped_count
+            + self.blocked_count
+            + self.rejected_count
+        )
+        if counted != self.total:
+            raise ValueError("outcome counts must reconcile with total")
+        by_outcome: dict[RouteOutcome, int] = {outcome: 0 for outcome in RouteOutcome}
+        for event in self.events:
+            by_outcome[event.outcome] += 1
+        expected = (
+            (RouteOutcome.PRIMARY, self.primary_count),
+            (RouteOutcome.REROUTED, self.rerouted_count),
+            (RouteOutcome.DROPPED, self.dropped_count),
+            (RouteOutcome.BLOCKED_TRUST_BOUNDARY, self.blocked_count),
+            (RouteOutcome.REJECTED_CONTRACT, self.rejected_count),
+        )
+        for outcome, count in expected:
+            if by_outcome[outcome] != count:
+                raise ValueError("outcome counts must match the events")
+        if sum(load.assigned for load in self.expert_loads) != (
+            self.primary_count + self.rerouted_count
+        ):
+            raise ValueError("expert loads must match the served count")
+        valid = self.total - self.rejected_count
+        pressure = self.rerouted_count + self.dropped_count + self.blocked_count
+        loss = self.dropped_count + self.blocked_count
+        for label, rate, numerator in (
+            ("pressure_rate", self.pressure_rate, pressure),
+            ("loss_rate", self.loss_rate, loss),
+        ):
+            if isinstance(rate, bool) or not isinstance(rate, (int, float)):
+                raise ValueError(f"{label} must be a number")  # noqa: TRY004 - validation failures are ValueError by contract
+            want = numerator / valid if valid else 0.0
+            if not math.isfinite(rate) or abs(rate - want) > 1e-9:
+                raise ValueError(f"{label} must match the counts")
+        load_names = {load.name for load in self.expert_loads}
+        for name in self.saturated_experts:
+            if name not in load_names:
+                raise ValueError("saturated experts must appear in expert_loads")
 
 
 def check_contract(item: WorkItem, contract: InputContract) -> tuple[str, ...]:
@@ -299,18 +425,7 @@ def route_batch(items: tuple[WorkItem, ...], policy: RoutingPolicy) -> AuditRepo
                 violations=violations,
                 detail="contract check failed before routing",
             )
-        elif policy.primary.boundary != item.boundary:
-            event = RouteEvent(
-                item_id=item.item_id,
-                outcome=RouteOutcome.BLOCKED_TRUST_BOUNDARY,
-                target_expert=None,
-                boundary=item.boundary,
-                violations=(),
-                detail=(
-                    f"primary expert {policy.primary.name} is outside boundary {item.boundary}"
-                ),
-            )
-        elif remaining[policy.primary.name] > 0:
+        elif policy.primary.boundary == item.boundary and remaining[policy.primary.name] > 0:
             remaining[policy.primary.name] -= 1
             event = RouteEvent(
                 item_id=item.item_id,
@@ -332,9 +447,12 @@ def route_batch(items: tuple[WorkItem, ...], policy: RoutingPolicy) -> AuditRepo
         + counts[RouteOutcome.BLOCKED_TRUST_BOUNDARY]
     )
     pressure_rate = pressure / valid if valid else 0.0
+    loss = counts[RouteOutcome.DROPPED] + counts[RouteOutcome.BLOCKED_TRUST_BOUNDARY]
+    loss_rate = loss / valid if valid else 0.0
     saturation = valid >= policy.saturation_min_samples and (
         pressure_rate >= policy.saturation_threshold
     )
+    saturated = tuple(expert.name for expert in experts if remaining[expert.name] == 0 and pressure)
     loads = tuple(
         ExpertLoad(
             name=expert.name,
@@ -352,19 +470,29 @@ def route_batch(items: tuple[WorkItem, ...], policy: RoutingPolicy) -> AuditRepo
         blocked_count=counts[RouteOutcome.BLOCKED_TRUST_BOUNDARY],
         rejected_count=counts[RouteOutcome.REJECTED_CONTRACT],
         pressure_rate=pressure_rate,
+        loss_rate=loss_rate,
         saturation_signal=saturation,
+        saturated_experts=saturated,
         events=tuple(events),
         expert_loads=loads,
     )
 
 
 def _route_fallback(item: WorkItem, policy: RoutingPolicy, remaining: dict[str, int]) -> RouteEvent:
-    """Pick the first in-boundary fallback with capacity, or declare why not."""
-    cross_boundary_capacity = False
+    """Pick the first in-boundary fallback with capacity, or declare why not.
+
+    Reached when the primary is full or sits outside the item
+    boundary. A foreign primary is never served from; its spare
+    capacity counts as cross-boundary capacity for the block
+    decision, exactly like a foreign fallback.
+    """
+    foreign: list[Expert] = []
+    if policy.primary.boundary != item.boundary and remaining[policy.primary.name] > 0:
+        foreign.append(policy.primary)
     for fallback in policy.fallbacks:
         if fallback.boundary != item.boundary:
             if remaining[fallback.name] > 0:
-                cross_boundary_capacity = True
+                foreign.append(fallback)
             continue
         if remaining[fallback.name] > 0:
             remaining[fallback.name] -= 1
@@ -376,7 +504,8 @@ def _route_fallback(item: WorkItem, policy: RoutingPolicy, remaining: dict[str, 
                 violations=(),
                 detail=f"primary at capacity, rerouted inside boundary {item.boundary}",
             )
-    if cross_boundary_capacity:
+    if foreign:
+        named = ", ".join(f"{expert.name} in boundary {expert.boundary}" for expert in foreign)
         return RouteEvent(
             item_id=item.item_id,
             outcome=RouteOutcome.BLOCKED_TRUST_BOUNDARY,
@@ -384,8 +513,8 @@ def _route_fallback(item: WorkItem, policy: RoutingPolicy, remaining: dict[str, 
             boundary=item.boundary,
             violations=(),
             detail=(
-                f"reroute would cross boundary {item.boundary}: "
-                "only cross-boundary capacity remains"
+                f"reroute from boundary {item.boundary} would cross into "
+                f"{named}: only cross-boundary capacity remains"
             ),
         )
     return RouteEvent(
@@ -399,17 +528,27 @@ def _route_fallback(item: WorkItem, policy: RoutingPolicy, remaining: dict[str, 
 
 
 class RerouteMonitor:
-    """Accumulate audit reports over time and fire on sustained pressure.
+    """Sliding-window saturation signal over recent audit reports.
 
     A single small batch can stay below the minimum sample forever
-    while the system saturates. The monitor sums contract-valid
-    items and pressure events across observed reports and applies
-    the same threshold rule to the totals, so the signal fires on
-    the aggregate. Counts only ever grow until ``reset``; the
-    caller owns the window by resetting.
+    while the system saturates, and a lifetime average dilutes a
+    spike after a long calm period until it never fires. The
+    monitor keeps the last ``window_reports`` reports and applies
+    the threshold rule to that window only, so the signal tracks
+    recent behavior: it fires on a sustained spike across small
+    batches and clears again once calm batches push the spike out
+    of the window. Pressure (rerouted + dropped + blocked) and
+    loss (dropped + blocked) are tracked separately, so a fallback
+    absorbing load as designed is distinguishable from work being
+    lost. The caller owns feeding each batch once.
     """
 
-    def __init__(self, saturation_threshold: float, saturation_min_samples: int) -> None:
+    def __init__(
+        self,
+        saturation_threshold: float,
+        saturation_min_samples: int,
+        window_reports: int,
+    ) -> None:
         if isinstance(saturation_threshold, bool) or not isinstance(
             saturation_threshold, (int, float)
         ):
@@ -417,38 +556,57 @@ class RerouteMonitor:
         if not math.isfinite(saturation_threshold) or not (0.0 < saturation_threshold <= 1.0):
             raise ValueError("saturation_threshold must be finite and in (0, 1]")
         _require_int(saturation_min_samples, "saturation_min_samples", 1)
+        _require_int(window_reports, "window_reports", 1)
         self._threshold = float(saturation_threshold)
         self._min_samples = saturation_min_samples
-        self._valid = 0
-        self._pressure = 0
+        self._window: deque[tuple[int, int, int, int]] = deque(maxlen=window_reports)
 
     @property
     def valid_total(self) -> int:
-        return self._valid
+        return sum(entry[0] for entry in self._window)
 
     @property
     def pressure_total(self) -> int:
-        return self._pressure
+        return sum(entry[1] for entry in self._window)
+
+    @property
+    def loss_total(self) -> int:
+        return sum(entry[2] for entry in self._window)
+
+    @property
+    def rerouted_total(self) -> int:
+        return sum(entry[3] for entry in self._window)
 
     @property
     def pressure_rate(self) -> float:
-        return self._pressure / self._valid if self._valid else 0.0
+        valid = self.valid_total
+        return self.pressure_total / valid if valid else 0.0
+
+    @property
+    def loss_rate(self) -> float:
+        valid = self.valid_total
+        return self.loss_total / valid if valid else 0.0
 
     @property
     def saturation_signal(self) -> bool:
-        return self._valid >= self._min_samples and (self.pressure_rate >= self._threshold)
+        return self.valid_total >= self._min_samples and (self.pressure_rate >= self._threshold)
 
     def observe(self, report: AuditReport) -> bool:
-        """Fold one report into the totals; return the signal after it."""
+        """Fold one report into the window; return the signal after it."""
         if not isinstance(report, AuditReport):
             raise ValueError("report must be an AuditReport")  # noqa: TRY004 - validation failures are ValueError by contract
-        self._valid += report.total - report.rejected_count
-        self._pressure += report.rerouted_count + report.dropped_count + report.blocked_count
+        self._window.append(
+            (
+                report.total - report.rejected_count,
+                report.rerouted_count + report.dropped_count + report.blocked_count,
+                report.dropped_count + report.blocked_count,
+                report.rerouted_count,
+            )
+        )
         return self.saturation_signal
 
     def reset(self) -> None:
-        self._valid = 0
-        self._pressure = 0
+        self._window.clear()
 
 
 def _require_record(record: object, label: str, keys: tuple[str, ...]) -> Mapping[str, object]:
@@ -539,3 +697,87 @@ def parse_routing_policy_record(record: object) -> RoutingPolicy:
             parsed["saturation_min_samples"], "saturation_min_samples", 1
         ),
     )
+
+
+def parse_batch_record(
+    record: object,
+) -> tuple[RoutingPolicy, tuple[WorkItem, ...]]:
+    """Parse one declared batch record fail-closed.
+
+    Shape: ``{"policy": {...}, "items": [{...}, ...]}``. Unknown
+    or missing keys are rejected, never defaulted.
+    """
+    parsed = _require_record(record, "batch", ("policy", "items"))
+    raw_items = parsed["items"]
+    if not isinstance(raw_items, (list, tuple)):
+        raise ValueError("batch items must be a list of work item records")  # noqa: TRY004 - validation failures are ValueError by contract
+    return (
+        parse_routing_policy_record(parsed["policy"]),
+        tuple(parse_work_item_record(entry) for entry in raw_items),
+    )
+
+
+def report_to_dict(report: AuditReport) -> dict[str, object]:
+    """Serialize a report to plain JSON-shaped data, events included."""
+    if not isinstance(report, AuditReport):
+        raise ValueError("report must be an AuditReport")  # noqa: TRY004 - validation failures are ValueError by contract
+    return {
+        "total": report.total,
+        "primary_count": report.primary_count,
+        "rerouted_count": report.rerouted_count,
+        "dropped_count": report.dropped_count,
+        "blocked_count": report.blocked_count,
+        "rejected_count": report.rejected_count,
+        "pressure_rate": report.pressure_rate,
+        "loss_rate": report.loss_rate,
+        "saturation_signal": report.saturation_signal,
+        "saturated_experts": list(report.saturated_experts),
+        "events": [
+            {
+                "item_id": event.item_id,
+                "outcome": event.outcome.value,
+                "target_expert": event.target_expert,
+                "boundary": event.boundary,
+                "violations": list(event.violations),
+                "detail": event.detail,
+            }
+            for event in report.events
+        ],
+        "expert_loads": [
+            {
+                "name": load.name,
+                "boundary": load.boundary,
+                "capacity": load.capacity,
+                "assigned": load.assigned,
+            }
+            for load in report.expert_loads
+        ],
+    }
+
+
+def main(argv: list[str]) -> int:
+    """Audit one declared batch file and print the report as JSON.
+
+    Usage: ``python -m mcp_guard.reroute_audit <batch.json>``.
+    Exit 0: clean batch. Exit 1: gate failed (saturation signal,
+    or any dropped or blocked item; the report on stdout names
+    them). Exit 2: input error, nothing audited.
+    """
+    if len(argv) != 1:
+        print("usage: python -m mcp_guard.reroute_audit <batch.json>", file=sys.stderr)
+        return 2
+    try:
+        record: object = json.loads(Path(argv[0]).read_text(encoding="utf-8"))
+        policy, items = parse_batch_record(record)
+        report = route_batch(items, policy)
+    except (OSError, ValueError) as error:
+        print(f"input error: {error}", file=sys.stderr)
+        return 2
+    print(json.dumps(report_to_dict(report), indent=2, sort_keys=True))
+    if report.saturation_signal or report.dropped_count or report.blocked_count:
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
