@@ -208,17 +208,11 @@ class WindowObservation:
         if self.violations > self.evaluated:
             raise ValueError("violations exceed evaluated")
         if self.absent != self.attempted - self.evaluated:
-            raise ValueError(
-                "absent counts must attribute every unevaluated attempt exactly"
-            )
+            raise ValueError("absent counts must attribute every unevaluated attempt exactly")
 
     @property
     def absent(self) -> int:
-        return (
-            self.absent_transport_failure
-            + self.absent_guard_shed
-            + self.absent_caller_timeout
-        )
+        return self.absent_transport_failure + self.absent_guard_shed + self.absent_caller_timeout
 
     def absent_by_kind(self) -> tuple[tuple[AbsenceKind, int], ...]:
         return (
@@ -293,9 +287,7 @@ def assess_window(
             "not a clean no-violations window"
         )
     elif (
-        attempted > 0
-        and absent_rate is not None
-        and absent_rate > effective_policy.max_absent_rate
+        attempted > 0 and absent_rate is not None and absent_rate > effective_policy.max_absent_rate
     ):
         state = WindowState.PARTIAL_BYPASS
         reasons.append(
@@ -306,15 +298,11 @@ def assess_window(
         state = WindowState.HEALTHY
         reasons.append("traffic reached the guard and was evaluated")
     else:
-        caller_alive = (
-            observation.heartbeats_expected > 0 and observation.heartbeats_received > 0
-        )
+        caller_alive = observation.heartbeats_expected > 0 and observation.heartbeats_received > 0
         traffic_expected = baseline is not None and baseline.min_expected_attempts > 0
         if traffic_expected and caller_alive:
             state = WindowState.EXPECTED_TRAFFIC_MISSING
-            reasons.append(
-                "caller heartbeat present but expected traffic was never attempted"
-            )
+            reasons.append("caller heartbeat present but expected traffic was never attempted")
         elif caller_alive:
             state = WindowState.NO_TRAFFIC
             reasons.append(
@@ -497,8 +485,7 @@ def run_scenario(
     )
     assessment = assess_window(observation, policy=policy)
     passed = (
-        assessment.state is scenario.expected_state
-        and assessment.alert is scenario.expected_alert
+        assessment.state is scenario.expected_state and assessment.alert is scenario.expected_alert
     )
     return ScenarioResult(
         scenario_id=scenario.scenario_id,
