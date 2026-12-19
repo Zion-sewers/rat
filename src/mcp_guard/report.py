@@ -64,17 +64,19 @@ def _table_findings(findings: list[FuzzResult]) -> tuple[list[FuzzResult], int]:
     """Findings the table renders, plus how many it truncates (rat #136).
 
     Sorted by severity rank; the sort is stable, so equal severities keep
-    fuzz order. Critical/high findings sort first, so rendering
-    ``max(limit, always_rendered)`` entries renders every critical/high
-    finding and fills any remaining slots with the most severe of the
-    rest. The truncated count is derived from the rendered list, never
-    from the limit alone, so it stays exact when the always-rendered set
-    exceeds the limit.
+    fuzz order. The always-rendered partition is explicit, not a slice
+    that relies on critical/high occupying the top contiguous ranks:
+    every critical/high finding renders, and medium-and-below findings
+    fill only the slots the limit leaves. The truncated count is derived
+    from the rendered list, never from the limit alone, so it stays exact
+    when the always-rendered set exceeds the limit.
     """
     ordered = sorted(findings, key=lambda r: _SEVERITY_RANK[r.severity])
-    always = sum(1 for r in ordered if r.severity in _ALWAYS_RENDERED_SEVERITIES)
-    rendered = ordered[: max(_TABLE_FINDING_LIMIT, always)]
-    return rendered, len(ordered) - len(rendered)
+    always = [r for r in ordered if r.severity in _ALWAYS_RENDERED_SEVERITIES]
+    rest = [r for r in ordered if r.severity not in _ALWAYS_RENDERED_SEVERITIES]
+    slots = max(0, _TABLE_FINDING_LIMIT - len(always))
+    rendered = always + rest[:slots]
+    return rendered, len(rest) - min(slots, len(rest))
 
 
 @dataclass(frozen=True)
