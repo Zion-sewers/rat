@@ -672,6 +672,20 @@ class AuditEvent:
     refused_kind: str | None = None
     at: datetime = field(default_factory=_utcnow)
 
+    def __post_init__(self) -> None:
+        # Fields are tied to the event kind, so a malformed audit record
+        # is unrepresentable: write events carry provenance (and a
+        # refusal kind exactly when refused); aggregate events carry
+        # neither.
+        if self.kind in ("aggregate_released", "aggregate_suppressed"):
+            if self.provenance is not None or self.refused_kind is not None:
+                raise ValueError("aggregate audit events carry no provenance or refusal")
+        elif self.kind == "write_accepted":
+            if self.provenance is None or self.refused_kind is not None:
+                raise ValueError("accepted-write audit events carry provenance only")
+        elif self.provenance is None or not self.refused_kind:
+            raise ValueError("refused-write audit events carry provenance and refusal kind")
+
 
 class AggregateStatus(str, Enum):
     """Outcome of a cross-user aggregate query (rat #99)."""
@@ -699,8 +713,12 @@ class CrossUserAggregate:
     def __post_init__(self) -> None:
         if not isinstance(self.status, AggregateStatus):
             raise TypeError("aggregate status must be an AggregateStatus")
-        if not isinstance(self.quorum, int) or isinstance(self.quorum, bool) or self.quorum < 2:
-            raise ValueError("aggregate quorum must be an int of at least 2")
+        if (
+            not isinstance(self.quorum, int)
+            or isinstance(self.quorum, bool)
+            or self.quorum < CROSS_USER_QUORUM
+        ):
+            raise ValueError(f"aggregate quorum must be an int of at least {CROSS_USER_QUORUM}")
         if self.status is AggregateStatus.SUPPRESSED and self.contributor_count is not None:
             raise ValueError("a suppressed aggregate must not carry a count")
         if self.status is AggregateStatus.RELEASED and (
@@ -915,22 +933,28 @@ class MemoryService:
         substring. Below ``CROSS_USER_QUORUM`` distinct contributors
         the result is SUPPRESSED with no count; at or above quorum it
         is RELEASED with the count and nothing else. A requester who
-        has not opted in gets SUPPRESSED regardless — cross-user
-        signals are reciprocal, so a non-contributor cannot probe.
-        Every query is audited by outcome; the phrase is never logged.
+        has not opted in gets SUPPRESSED regardless. Opting in is one
+        call and proves no contribution; the gate keeps non-consenting
+        requesters out, it does not make probing impossible. Every
+        answered query is audited by outcome; the phrase is never
+        logged, and refused queries (bad scope, malformed phrase)
+        raise before any audit append.
         Raises ``TenantScopeError`` without a user scope, the
         identity's own credential errors when expired/revoked/foreign,
         ``TypeError`` on a malformed kind or phrase, ``ValueError`` on
         an empty phrase (an empty phrase matches every entry and would
         turn the aggregate into a contributor census).
         """
+        # Scope first: a call without a user scope raises
+        # TenantScopeError unconditionally, never masked by a malformed
+        # kind or phrase.
+        self._check_identity(identity)
         if not isinstance(kind, MemoryKind):
             raise TypeError("aggregate kind must be a MemoryKind")
         if not isinstance(phrase, str):
             raise TypeError("aggregate phrase must be a string")
         if not phrase.strip():
             raise ValueError("aggregate phrase must be non-empty")
-        self._check_identity(identity)
         namespace = MemoryNamespace(identity=identity, org=self._org, kind=kind)
         contributors: set[str] = set()
         if identity.audit_token in self._cross_user_opt_ins:
