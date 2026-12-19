@@ -776,6 +776,7 @@ def _handle_gateway_end(session: _GatewaySession) -> None:
                     "task_id": _scrub_text(task_id),
                     "error": _scrub_text(str(e)),
                     "problem": e.problem.to_dict(),
+                    "rejection": e.rejection.message if e.rejection else None,
                     "teardown": scrub_for_output(e.report.to_dict(), PiiTokenizer()),
                 }
             )
@@ -968,6 +969,7 @@ def _handle_gateway_line(session: _GatewaySession, line: str) -> None:
                     "denied": True,
                     "reason": _log_tokenizer.tokenize_text(str(e))[0],
                     "problem": e.problem.to_dict(),
+                    "rejection": e.rejection.message if e.rejection else None,
                     "lifecycle_audit": scrub_for_output(
                         session.lifecycle.audit_log.to_json()[lc_before:], PiiTokenizer()
                     ),
@@ -983,6 +985,7 @@ def _handle_gateway_line(session: _GatewaySession, line: str) -> None:
                     "denied": True,
                     "reason": _log_tokenizer.tokenize_text(str(e))[0],
                     "problem": e.problem.to_dict(),
+                    "rejection": e.rejection.message if e.rejection else None,
                     "lifecycle_audit": scrub_for_output(
                         session.lifecycle.audit_log.to_json()[lc_before:], PiiTokenizer()
                     ),
@@ -1027,6 +1030,7 @@ def _handle_gateway_line(session: _GatewaySession, line: str) -> None:
                     "denied": True,
                     "reason": _log_tokenizer.tokenize_text(str(e))[0],
                     "problem": e.problem.to_dict(),
+                    "rejection": e.rejection.message if e.rejection else None,
                     "audit": session.lifecycle.gateway_audit_log(task_id, server).to_json()[
                         gw_before:
                     ],
@@ -1042,6 +1046,7 @@ def _handle_gateway_line(session: _GatewaySession, line: str) -> None:
                     "denied": True,
                     "reason": _log_tokenizer.tokenize_text(str(e))[0],
                     "problem": e.problem.to_dict(),
+                    "rejection": e.rejection.message if e.rejection else None,
                     "lifecycle_audit": scrub_for_output(
                         session.lifecycle.audit_log.to_json()[lc_before:], PiiTokenizer()
                     ),

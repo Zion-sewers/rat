@@ -4464,6 +4464,29 @@ DEFAULTS: list[Default] = [
         ),
         location="src/mcp_guard/guard_absence.py",
     ),
+    Default(
+        id="rejection:check_rejection:param:evidence",
+        kind="param-default",
+        value="()",
+        rationale=(
+            "No declared evidence means the leak check has nothing to "
+            "prove absent; citation, category, and internal-detail "
+            "checks still run. Declaring matched fragments is the "
+            "caller's contract, stated in the module docstring."
+        ),
+        location="src/mcp_guard/rejection.py",
+    ),
+    Default(
+        id="rejection:reject:param:evidence",
+        kind="param-default",
+        value="()",
+        rationale=(
+            "A rejection rendered from rule id and category alone "
+            "cannot leak undeclared evidence; when the caller declares "
+            "evidence, the post-check must pass before emission."
+        ),
+        location="src/mcp_guard/rejection.py",
+    ),
 ]
 
 BY_ID: dict[str, Default] = {d.id: d for d in DEFAULTS}
