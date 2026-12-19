@@ -231,6 +231,17 @@ DEFAULTS: list[Default] = [
         location="src/mcp_guard/fuzzer.py",
     ),
     Default(
+        id="fuzzer:FuzzEngine._fire_payload:except:ProtocolDesyncError",
+        kind="except-path",
+        value="ProtocolDesyncError",
+        rationale=(
+            "A desynchronised frame stream (rat#134) means no verdict is "
+            "attributable to the probe: INCONCLUSIVE, campaign halted, "
+            "never CRASH (the server did not die) and never SAFE."
+        ),
+        location="src/mcp_guard/fuzzer.py",
+    ),
+    Default(
         id="fuzzer:FuzzEngine._fire_payload:except:ConnectionError",
         kind="except-path",
         value="ConnectionError",
