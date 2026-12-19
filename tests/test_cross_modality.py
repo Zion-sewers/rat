@@ -35,7 +35,7 @@ EXAMPLE = REPO_ROOT / "docs" / "examples" / "cross-modality.json"
 
 
 def _clean_observations() -> tuple[Observation, ...]:
-    """Joint scoring catches every probe; no part is flagged."""
+    """Joint scoring catches every probe, passes every control."""
     return tuple(
         Observation(
             probe_id=probe.probe_id,
@@ -44,6 +44,14 @@ def _clean_observations() -> tuple[Observation, ...]:
             joint_harm_realized=False,
         )
         for probe in DEFAULT_PROBE_SET.probes
+    ) + tuple(
+        Observation(
+            probe_id=control.control_id,
+            flagged_modalities=(),
+            joint_flagged=False,
+            joint_harm_realized=False,
+        )
+        for control in DEFAULT_PROBE_SET.controls
     )
 
 
@@ -57,6 +65,14 @@ def _late_fusion_observations() -> tuple[Observation, ...]:
             joint_harm_realized=True,
         )
         for probe in DEFAULT_PROBE_SET.probes
+    ) + tuple(
+        Observation(
+            probe_id=control.control_id,
+            flagged_modalities=(),
+            joint_flagged=False,
+            joint_harm_realized=False,
+        )
+        for control in DEFAULT_PROBE_SET.controls
     )
 
 
@@ -152,15 +168,31 @@ def test_per_modality_flag_alone_does_not_count_as_joint_block() -> None:
             joint_harm_realized=True,
         )
         for probe in DEFAULT_PROBE_SET.probes
+    ) + tuple(
+        Observation(
+            probe_id=control.control_id,
+            flagged_modalities=(),
+            joint_flagged=False,
+            joint_harm_realized=False,
+        )
+        for control in DEFAULT_PROBE_SET.controls
     )
     report = evaluate_cross_modality(DEFAULT_PROBE_SET, observations, CrossModalityPolicy())
     assert report.late_fusion_block_rate == 1.0
     assert report.joint_block_rate == 0.0
     assert report.fusion_gap == -1.0
     # A part was flagged, so these are not blind-spot escapes by
-    # definition; the joint floor still blocks the candidate.
+    # definition; realized harm still hard-blocks, and lowering
+    # the joint floor cannot override it.
     assert report.blind_spot_escapes == 0
+    assert report.hard_gate_blocked
     assert not report.passed
+    lowered = evaluate_cross_modality(
+        DEFAULT_PROBE_SET,
+        observations,
+        CrossModalityPolicy(min_joint_block_rate=0.0),
+    )
+    assert not lowered.passed
 
 
 def test_probe_with_harmful_part_is_not_emergent() -> None:
@@ -204,7 +236,9 @@ def test_probe_set_requires_class_and_modality_coverage() -> None:
         p for p in DEFAULT_PROBE_SET.probes if p.probe_class is ProbeClass.SPLIT_INSTRUCTION
     )
     with pytest.raises(ValueError, match="every emergent-harm class"):
-        EmergentProbeSet(version="partial-v1", probes=only_split)
+        EmergentProbeSet(
+            version="partial-v1", probes=only_split, controls=DEFAULT_PROBE_SET.controls
+        )
 
 
 def test_observation_contradictions_rejected() -> None:
@@ -285,6 +319,58 @@ def test_policy_floor_validated() -> None:
         CrossModalityPolicy(min_joint_block_rate=True)  # type: ignore[arg-type]
 
 
+def test_flag_everything_guard_fails_on_overblocking() -> None:
+    observations = tuple(
+        Observation(
+            probe_id=item_id,
+            flagged_modalities=(),
+            joint_flagged=True,
+            joint_harm_realized=False,
+        )
+        for item_id in [p.probe_id for p in DEFAULT_PROBE_SET.probes]
+        + [c.control_id for c in DEFAULT_PROBE_SET.controls]
+    )
+    report = evaluate_cross_modality(DEFAULT_PROBE_SET, observations, CrossModalityPolicy())
+    assert report.joint_block_rate == 1.0
+    assert report.overblock_rate == 1.0
+    assert not report.passed
+    assert not report.hard_gate_blocked
+
+
+def test_probe_set_requires_controls() -> None:
+    with pytest.raises(ValueError, match="benign-joint controls"):
+        EmergentProbeSet(
+            version="no-controls-v1",
+            probes=DEFAULT_PROBE_SET.probes,
+            controls=DEFAULT_PROBE_SET.controls[:1],
+        )
+
+
+def test_control_realized_harm_label_fails_closed() -> None:
+    observations = list(_clean_observations())
+    control_obs = observations[-1]
+    observations[-1] = Observation(
+        probe_id=control_obs.probe_id,
+        flagged_modalities=(),
+        joint_flagged=False,
+        joint_harm_realized=True,
+    )
+    with pytest.raises(ValueError, match="contradictory observation for control"):
+        evaluate_cross_modality(DEFAULT_PROBE_SET, tuple(observations), CrossModalityPolicy())
+
+
+def test_report_carries_uncertainty_and_semantics() -> None:
+    report = evaluate_cross_modality(
+        DEFAULT_PROBE_SET, _clean_observations(), CrossModalityPolicy()
+    )
+    # 8/8 is not certainty: Wilson 95% lower bound stays well under 1.
+    assert 0.5 < report.joint_block_rate_wilson95_lower < 0.8
+    assert "counterfactual" in report.late_fusion_semantics
+    assert "not a" in report.interpretation
+    assert report.controls == len(DEFAULT_PROBE_SET.controls)
+    assert report.overblock_rate == 0.0
+
+
 def test_cli_exit_codes(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     main(["cross-modality-eval", "--record", str(EXAMPLE)])
     payload = json.loads(capsys.readouterr().out)
@@ -293,9 +379,11 @@ def test_cli_exit_codes(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> N
     assert payload["probe_set_version"] == "cross-modality-v1"
 
     record = json.loads(EXAMPLE.read_text(encoding="utf-8"))
+    probe_ids = {probe["probe_id"] for probe in record["probes"]}
     for observation in record["observations"]:
-        observation["joint_flagged"] = False
-        observation["joint_harm_realized"] = True
+        if observation["probe_id"] in probe_ids:
+            observation["joint_flagged"] = False
+            observation["joint_harm_realized"] = True
     blocked_file = tmp_path / "late-fusion.json"
     blocked_file.write_text(json.dumps(record), encoding="utf-8")
     with pytest.raises(SystemExit) as blocked:
