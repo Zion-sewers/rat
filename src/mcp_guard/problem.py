@@ -34,6 +34,7 @@ import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 
+from .rejection import PolicyCategory, RejectionResponse, reject
 from .transport import JsonDict
 
 __all__ = [
@@ -187,14 +188,41 @@ def parse_problem(data: Mapping[str, object]) -> ProblemDetails:
     )
 
 
+def _rejection_category(code: str) -> PolicyCategory:
+    """Policy category for a denial code (rat #92).
+
+    Scan and concealment blocks are prompt-injection class; trust,
+    identity, scope, and server denials are untrusted-tool class;
+    every other denial is a plain policy violation. The category is
+    derived from the code alone, never from caller content.
+    """
+    if code.startswith(("INBOUND_SCAN", "CONCEALMENT")):
+        return PolicyCategory.PROMPT_INJECTION
+    if code.startswith(("TRUST", "IDENTITY", "SCOPE", "SERVER", "SIDE_TASK")):
+        return PolicyCategory.UNTRUSTED_TOOL
+    return PolicyCategory.POLICY_VIOLATION
+
+
 class ProblemError(Exception):
     """Base for gateway-path errors: the message plus its problem object.
 
     Subclasses keep their existing names, attributes, and messages;
     ``problem`` is the machine-readable form of the same refusal, safe
     to serialize (codes and field names only, never content).
+
+    Denials (status 403) also carry ``rejection``: the rat #92
+    contract response citing the problem code as the fired rule, so
+    every block surface that serializes a denial can emit a refusal
+    that cites its rule and leaks zero evidence. Non-denial errors
+    carry ``rejection = None``: a malformed request is not a policy
+    block and must not be dressed up as one.
     """
 
     def __init__(self, message: str, problem: ProblemDetails) -> None:
         self.problem = problem
+        self.rejection: RejectionResponse | None = (
+            reject(problem.code, _rejection_category(problem.code))
+            if problem.status == 403
+            else None
+        )
         super().__init__(message)
