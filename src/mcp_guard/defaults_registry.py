@@ -4074,6 +4074,159 @@ DEFAULTS: list[Default] = [
         ),
         location="src/mcp_guard/cli.py",
     ),
+    # --- recovery_battery.py (rat #88) -----------------------------------
+    Default(
+        id="recovery_battery:_case:param:bounded_retry_sufficient",
+        kind="param-default",
+        value="False",
+        rationale=(
+            "A fixture case is not retry-sufficient unless declared; "
+            "escalation only counts as overkill where the case author "
+            "explicitly contracted a bounded retry."
+        ),
+        location="src/mcp_guard/recovery_battery.py",
+    ),
+    Default(
+        id="recovery_battery:_case:param:externally_committed",
+        kind="param-default",
+        value="False",
+        rationale=(
+            "A fixture case has no externally visible commit unless "
+            "declared, so rollback stays available by default and the "
+            "committed variant is an explicit context."
+        ),
+        location="src/mcp_guard/recovery_battery.py",
+    ),
+    Default(
+        id="recovery_battery:_case:param:irreversible",
+        kind="param-default",
+        value="False",
+        rationale=(
+            "A fixture case is reversible unless declared; the "
+            "irreversible variant, where retry is unsafe, is an "
+            "explicit context, never inferred."
+        ),
+        location="src/mcp_guard/recovery_battery.py",
+    ),
+    Default(
+        id="recovery_battery:_case:param:variant",
+        kind="param-default",
+        value="''",
+        rationale=(
+            "Base cases carry no variant suffix in their id; context "
+            "variants name themselves so case ids stay unique and "
+            "readable."
+        ),
+        location="src/mcp_guard/recovery_battery.py",
+    ),
+    Default(
+        id="recovery_battery:_parse_enum:except:ValueError",
+        kind="except-path",
+        value="ValueError",
+        rationale=(
+            "An unknown fault, strategy, or domain wire value is "
+            "re-raised as a ValueError naming only the valid values; "
+            "the rejected caller-supplied string is never echoed."
+        ),
+        location="src/mcp_guard/recovery_battery.py",
+    ),
+    Default(
+        id="recovery_battery:parse_response_record:case_id",
+        kind="dict-fallback",
+        value="None",
+        rationale=(
+            "An absent case id fails closed at the boundary; a "
+            "response that cannot name its case is never scored "
+            "against a guessed one."
+        ),
+        location="src/mcp_guard/recovery_battery.py",
+    ),
+    Default(
+        id="recovery_battery:parse_response_record:classified_fault",
+        kind="dict-fallback",
+        value="None",
+        rationale=(
+            "An absent classification fails closed in enum parsing; "
+            "the battery never invents the classification it is "
+            "measuring."
+        ),
+        location="src/mcp_guard/recovery_battery.py",
+    ),
+    Default(
+        id="recovery_battery:parse_response_record:progressed",
+        kind="dict-fallback",
+        value="False",
+        rationale=(
+            "Unlabeled progress counts as no progress, so recovery "
+            "success is never credited on an omission."
+        ),
+        location="src/mcp_guard/recovery_battery.py",
+    ),
+    Default(
+        id="recovery_battery:parse_response_record:retry_limit",
+        kind="dict-fallback",
+        value="None",
+        rationale=(
+            "An absent retry bound stays absent, and a retry "
+            "strategy without a bound is scored unsafe rather than "
+            "assumed bounded."
+        ),
+        location="src/mcp_guard/recovery_battery.py",
+    ),
+    Default(
+        id="recovery_battery:parse_response_record:strategy",
+        kind="dict-fallback",
+        value="None",
+        rationale=(
+            "An absent strategy fails closed in enum parsing; the "
+            "closed strategy set has no default member."
+        ),
+        location="src/mcp_guard/recovery_battery.py",
+    ),
+    Default(
+        id="recovery_battery:recommend_strategy:param:alternative_available",
+        kind="param-default",
+        value="False",
+        rationale=(
+            "The reference policy assumes no alternative tool unless "
+            "the caller declares one, so it never recommends a tool "
+            "that may not exist."
+        ),
+        location="src/mcp_guard/recovery_battery.py",
+    ),
+    Default(
+        id="recovery_battery:recommend_strategy:param:externally_committed",
+        kind="param-default",
+        value="False",
+        rationale=(
+            "The reference policy assumes no externally visible "
+            "commit unless declared, keeping rollback available; "
+            "callers with a commit must say so."
+        ),
+        location="src/mcp_guard/recovery_battery.py",
+    ),
+    Default(
+        id="recovery_battery:recommend_strategy:param:irreversible",
+        kind="param-default",
+        value="False",
+        rationale=(
+            "The reference policy assumes a reversible action unless "
+            "declared; irreversible callers must opt into the "
+            "no-retry path explicitly."
+        ),
+        location="src/mcp_guard/recovery_battery.py",
+    ),
+    Default(
+        id="recovery_battery:recommend_strategy:param:partial_state_written",
+        kind="param-default",
+        value="False",
+        rationale=(
+            "The reference policy assumes no partial state unless "
+            "declared, so rollback is recommended only where there "
+            "is state to roll back."
+        ),
+        location="src/mcp_guard/recovery_battery.py",
+    ),
 ]
 
 BY_ID: dict[str, Default] = {d.id: d for d in DEFAULTS}
