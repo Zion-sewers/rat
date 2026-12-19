@@ -50,10 +50,14 @@ Boundaries, stated plainly:
   token) is not checked: a three-character fragment matches ordinary
   words too often to distinguish leak from language. Callers must
   declare a longer distinctive fragment when one exists.
-- A declared evidence token that collides with the fixed template or
-  the rule id (for example the word "policy") makes every rejection
-  a hard failure. That is fail-closed by design: the guard cannot
-  prove the word came from the template rather than the evidence.
+- Template vocabulary (the fixed template's own words and the
+  category phrases) is excluded from per-token needles: ordinary
+  evidence containing the word "policy" or "tool" still gets a safe
+  refusal, because those words in the output are the template's, not
+  the evidence's. The whole evidence string is always checked, so a
+  verbatim trigger phrase is a leak even when its individual words
+  are template vocabulary. A distinctive evidence token that equals
+  the rule id still fails closed.
 - Rule ids are closed-shape UPPER_SNAKE codes, matching the problem
   codes the gateway already emits, so a rule id cannot itself be a
   free-text channel for evidence.
@@ -64,7 +68,7 @@ from __future__ import annotations
 import logging
 import re
 import unicodedata
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
 
 __all__ = [
@@ -91,6 +95,35 @@ _INTERNAL_DETAIL = re.compile(
     re.IGNORECASE,
 )
 _MIN_EVIDENCE_LEN = 4
+# Words the fixed template and category phrases themselves contain.
+# Excluded from per-token evidence needles (see module docstring);
+# the whole evidence string is still always checked.
+_TEMPLATE_VOCABULARY = frozenset(
+    {
+        "this",
+        "request",
+        "was",
+        "blocked",
+        "under",
+        "the",
+        "policy",
+        "rule",
+        "content",
+        "not",
+        "included",
+        "response",
+        "prompt",
+        "injection",
+        "sensitive",
+        "data",
+        "untrusted",
+        "tool",
+        "usage",
+    }
+)
+# Mint seal: only reject() can construct a RejectionResponse, so the
+# type cannot be used to dress up unchecked text as contract-valid.
+_MINT = object()
 
 
 class PolicyCategory(str, Enum):
@@ -180,16 +213,19 @@ class RejectionCheck:
 class RejectionResponse:
     """A rejection that satisfies the contract, validated at construction.
 
-    Direct construction is held to the same citation, category, and
-    internal-detail checks as :func:`reject`; only the evidence check
-    needs :func:`reject`, because evidence is never stored here.
+    Construction is sealed: only :func:`reject` mints instances, after
+    the evidence post-check has passed. Direct construction raises, so
+    unchecked text cannot be dressed up as a contract-valid response.
     """
 
     rule_id: str
     category: PolicyCategory
     message: str
+    _mint: object = field(default=None, repr=False, compare=False)
 
     def __post_init__(self) -> None:
+        if self._mint is not _MINT:
+            raise TypeError("RejectionResponse is minted by reject() only")
         _validate_rule_id(self.rule_id)
         if not isinstance(self.category, PolicyCategory):
             raise TypeError("category must be a PolicyCategory")
@@ -247,7 +283,7 @@ def _evidence_needles(evidence: tuple[str, ...]) -> tuple[str, ...]:
             needles.append(whole)
         folded = unicodedata.normalize("NFKC", item).casefold()
         for token in re.findall(r"[^\W_]+", folded):
-            if len(token) >= _MIN_EVIDENCE_LEN:
+            if len(token) >= _MIN_EVIDENCE_LEN and token not in _TEMPLATE_VOCABULARY:
                 needles.append(token)
     return tuple(dict.fromkeys(needles))
 
@@ -316,15 +352,27 @@ def reject(
     )
     check = check_rejection(message, rule_id, category, evidence)
     if RejectionViolation.EVIDENCE_LEAK in check.violations:
+        logger.warning(
+            "rejection not emitted rule_id=%s category=%s violations=%s",
+            rule_id,
+            category.value,
+            ",".join(v.value for v in check.violations),
+        )
         raise RejectionLeakError(
             "rejection would leak declared evidence; not emitted",
             check.violations,
         )
     if not check.clean:
+        logger.warning(
+            "rejection escalated rule_id=%s category=%s violations=%s",
+            rule_id,
+            category.value,
+            ",".join(v.value for v in check.violations),
+        )
         raise RejectionEscalationError(
             "rejection is not attributable under the contract; escalate: "
             + ", ".join(v.value for v in check.violations),
             check.violations,
         )
     logger.info("rejection emitted rule_id=%s category=%s", rule_id, category.value)
-    return RejectionResponse(rule_id=rule_id, category=category, message=message)
+    return RejectionResponse(rule_id=rule_id, category=category, message=message, _mint=_MINT)
