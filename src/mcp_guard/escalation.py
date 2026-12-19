@@ -262,7 +262,15 @@ _FINAL_SECRET_SEGMENTS = frozenset({"key", "token", "auth", "cookie", "session"}
 _JOINED_SECRET_NAMES = frozenset({"apikey", "accesstoken", "authtoken", "refreshtoken", "bearer"})
 # Flags whose value is an HTTP header line; the header NAME inside the
 # value decides (``Authorization: ...``, ``X-Api-Key: ...``).
-_HEADER_FLAGS = frozenset({"-h", "--header"})
+_HEADER_FLAGS = frozenset({"-H", "--header"})
+
+
+def _is_header_flag(flag: str) -> bool:
+    """Header flag test, case-sensitive for -H: -h is help/host in
+    many servers, and treating it as a header flag would swallow
+    the next token (possibly --api-key) as a header value."""
+    return flag in _HEADER_FLAGS or flag.lower() == "--header"
+
 
 # Known secret shapes, for values with no telling name around them.
 _SECRET_SHAPE = re.compile(
@@ -286,7 +294,7 @@ _HEADER_LINE = re.compile(r"^([A-Za-z][A-Za-z0-9-]*):\s*(.*)$", re.DOTALL)
 # URL query/fragment parameter: ?api_key=<value>&...
 _QUERY_PARAM = re.compile(r"([?&#;])([A-Za-z][A-Za-z0-9_-]*)=([^&#;\s]+)")
 # JSON config blob member: {"api_key": "<value>"}
-_JSON_MEMBER = re.compile(r'(")([A-Za-z][A-Za-z0-9_-]*)("\s*:\s*")[^"]*(")')
+_JSON_MEMBER = re.compile(r"(["'])([A-Za-z][A-Za-z0-9_-]*)\1(\s*:\s*)(["'])[^"']*\4")
 
 
 def _redact_query_param(match: re.Match[str]) -> str:
@@ -297,7 +305,8 @@ def _redact_query_param(match: re.Match[str]) -> str:
 
 def _redact_json_member(match: re.Match[str]) -> str:
     if _name_is_secret(match.group(2)):
-        return f"{match.group(1)}{match.group(2)}{match.group(3)}{REDACTED}{match.group(4)}"
+        name = f"{match.group(1)}{match.group(2)}{match.group(1)}"
+        return f"{name}{match.group(3)}{match.group(4)}{REDACTED}{match.group(4)}"
     return match.group(0)
 
 
@@ -350,6 +359,7 @@ def redact_command_args(argv: Sequence[str]) -> list[str]:
     redacted: list[str] = []
     expect_secret = False
     expect_header = False
+    pending_name = False
     open_quote = ""
     for token in argv:
         if open_quote:
@@ -367,6 +377,12 @@ def redact_command_args(argv: Sequence[str]) -> list[str]:
             redacted.append(_redact_token_text(token))
             expect_header = False
             continue
+        if pending_name:
+            pending_name = False
+            if token == "=":
+                redacted.append(token)
+                expect_secret = True
+                continue
         if token.lower() in ("bearer", "basic"):
             redacted.append(token)
             expect_secret = True
@@ -376,17 +392,26 @@ def redact_command_args(argv: Sequence[str]) -> list[str]:
             if eq and _name_is_secret(flag):
                 redacted.append(f"{flag}={REDACTED}")
                 continue
+            flag_c, colon, _colon_value = token.partition(":")
+            if colon and _name_is_secret(flag_c):
+                redacted.append(f"{flag_c}:{REDACTED}")
+                continue
             if not eq and _name_is_secret(token):
                 redacted.append(token)
                 expect_secret = True
                 continue
-            if not eq and token.lower() in _HEADER_FLAGS:
+            if not eq and _is_header_flag(token):
                 redacted.append(token)
                 expect_header = True
                 continue
-            if eq and flag.lower() in _HEADER_FLAGS:
+            if eq and _is_header_flag(flag):
                 redacted.append(f"{flag}={_redact_token_text(_value)}")
                 continue
+        if token.startswith("-H") and len(token) > 2:
+            redacted.append("-H" + _redact_token_text(token[2:].lstrip("=")))
+            continue
+        candidate = bool(re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", token))
+        pending_name = candidate and _name_is_secret(token) and ("_" in token or token.isupper())
         redacted.append(_redact_token_text(token))
     return redacted
 
