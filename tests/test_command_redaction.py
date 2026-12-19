@@ -13,6 +13,7 @@ import argparse
 import io
 import json
 import logging
+from typing import Self
 
 import pytest
 
@@ -172,7 +173,7 @@ def test_cli_startup_log_redacts_secret_args(
         def __init__(self, command: list[str], timeout: float = 10.0) -> None:
             self.command = command
 
-        def __enter__(self) -> _EmptyTransport:
+        def __enter__(self) -> Self:
             return self
 
         def __exit__(self, *exc: object) -> None:
@@ -194,3 +195,72 @@ def test_cli_startup_log_redacts_secret_args(
         cli._run_fuzz(args)
     assert VALUE not in caplog.text
     assert f"Starting MCP server: some-server --api-key {REDACTED}" in caplog.text
+
+
+def test_query_string_and_json_blob_secrets_are_redacted() -> None:
+    redacted = redact_command_args(
+        [
+            "server",
+            f"https://example.com/mcp?api_key={VALUE}&mode=fast",
+            '{"api_key": "' + VALUE + '", "mode": "fast"}',
+            "-H",
+            f"Authorization: {VALUE}",
+        ]
+    )
+    joined = " ".join(redacted)
+    assert VALUE not in joined
+    assert "mode=fast" in joined
+    assert '"mode": "fast"' in joined
+
+
+def test_cli_report_never_holds_space_containing_secret(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """The report is built from argv-redacted tokens: a secret value with
+    spaces is one argv token, and joining raw argv first would make its
+    second half unrecoverable at emit time."""
+
+    class _OneToolTransport:
+        def __init__(self, command: list[str], timeout: float = 10.0) -> None:
+            self.command = command
+
+        def __enter__(self) -> Self:
+            return self
+
+        def __exit__(self, *exc: object) -> None:
+            return None
+
+        def list_tools(self) -> list[dict[str, str]]:
+            return [{"name": "lookup"}]
+
+    class _EmptyEngine:
+        transport_failure = None
+
+        def __init__(self, transport: object, delay_ms: int = 0) -> None:
+            self.transport = transport
+
+        def fuzz_tool(self, tool: dict[str, str]) -> list[object]:
+            return []
+
+    monkeypatch.setattr(cli, "StdioTransport", _OneToolTransport)
+    monkeypatch.setattr(cli, "FuzzEngine", _EmptyEngine)
+    args = argparse.Namespace(
+        server_command=["--", "some-server", "--password", f"{VALUE} second-half"],
+        timeout=1.0,
+        delay_ms=0,
+        format="json",
+        allow_empty_error_responses=False,
+        allow_identical_error_responses=False,
+    )
+    # Zero probes is an inconclusive run: exit 1 after emitting the report.
+    with caplog.at_level(logging.INFO, logger="mcp_guard.cli"), pytest.raises(SystemExit):
+        cli._run_fuzz(args)
+    emitted = capsys.readouterr().out
+    assert VALUE not in emitted
+    assert "second-half" not in emitted
+    assert VALUE not in caplog.text
+    assert "second-half" not in caplog.text
+    data = json.loads(emitted)
+    assert data["server"] == f"some-server --password {REDACTED}"
