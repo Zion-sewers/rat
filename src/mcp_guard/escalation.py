@@ -311,9 +311,8 @@ def _name_is_secret(name: str) -> bool:
     segments = [seg for seg in re.split(r"[-_]", lowered) if seg]
     if not segments:
         return False
-    if any(seg in _STRONG_SECRET_SEGMENTS for seg in segments):
-        return True
-    return segments[-1] in _FINAL_SECRET_SEGMENTS
+    strong = any(seg in _STRONG_SECRET_SEGMENTS for seg in segments)
+    return strong or segments[-1] in _FINAL_SECRET_SEGMENTS
 
 
 def _redact_token_text(token: str) -> str:
@@ -363,9 +362,8 @@ def redact_command_args(argv: Sequence[str]) -> list[str]:
         if expect_secret:
             redacted.append(REDACTED)
             expect_secret = False
-            if len(token) > 1 and token[0] in "\"'":
-                if not token.endswith(token[0]):
-                    open_quote = token[0]
+            if len(token) > 1 and token[0] in "\"'" and not token.endswith(token[0]):
+                open_quote = token[0]
             continue
         if expect_header:
             redacted.append(_redact_token_text(token))
