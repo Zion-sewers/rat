@@ -18,26 +18,39 @@ out-of-band from the guard's logs and classifies each window into a
 typed state. "Zero guard events" is distinguishable from "guard
 healthy, no traffic" only against an expected-traffic baseline or a
 caller heartbeat; with neither signal, a silent window is
-INDETERMINATE and never reads clean.
+INDETERMINATE and never reads clean. The baseline is a magnitude,
+not a flag: attempts below the declared minimum alert as
+EXPECTED_TRAFFIC_MISSING even when some traffic was evaluated, and
+heartbeat liveness is a received-to-expected ratio, not any-received.
 
 Rates always carry their denominators. The absent rate is
 absent/attempted and the violation rate is violations/evaluated; a
 rate with a zero denominator is None, never 0.0, because 0.0 would
 read as a clean report. Partial bypass is quantified as a rate, not
-hidden inside denominator-less violation counts.
+hidden inside denominator-less violation counts. ``accounting_clean``
+means the absence accounting is clean; it says nothing about
+violations, which are carried on the assessment next to it.
 
 Boundaries, stated plainly:
 - Counts are caller-labeled. This module accounts and classifies
   out-of-band caller records; it does not probe the network, run a
   guard, or detect absence the caller failed to record.
+- Window delivery is guaranteed by the caller. A window that never
+  arrives produces no assessment; declaring which windows are
+  expected (cadence, watermark, dead-man switch) is the deployment
+  layer's contract, not this module's. Inside a delivered window,
+  silence is classified, never assumed healthy.
 - Every unevaluated attempt must be attributed to an absence kind at
-  construction. Unattributed absence is rejected, not bucketed,
-  because an unattributed gap is the blind spot this axis exists to
-  close.
+  construction, with UNKNOWN as the explicit bucket for
+  unclassifiable failures. Unattributed absence is rejected, not
+  bucketed silently, because an unattributed gap is the blind spot
+  this axis exists to close.
 - The scenario matrix is a deterministic trace check: each scenario
   declares its expected state and alert cell, and the runner derives
   the window counts from the declared bypass fraction. A scenario
-  whose declared cell disagrees with the accounting fails.
+  whose declared cell disagrees with the accounting fails. It proves
+  the accounting labels injected counts correctly; it does not prove
+  a real caller records them.
 """
 
 from __future__ import annotations
@@ -51,6 +64,7 @@ from typing import TypeVar
 __all__ = [
     "AbsenceKind",
     "AbsencePolicy",
+    "AlertSeverity",
     "ChaosScenario",
     "GuardAbsenceEvent",
     "ScenarioReport",
@@ -61,12 +75,15 @@ __all__ = [
     "WindowState",
     "WindowSummary",
     "assess_window",
+    "assessment_to_record",
     "build_default_scenarios",
     "evaluate_scenarios",
+    "event_to_record",
     "parse_observation_record",
     "parse_scenario_record",
     "run_scenario",
     "summarize_windows",
+    "summary_to_record",
 ]
 
 EnumT = TypeVar("EnumT", bound=Enum)
@@ -76,7 +93,7 @@ def _parse_enum(cls: type[EnumT], value: object, label: str) -> EnumT:
     """Parse an enum wire value; the rejected value is never echoed."""
     valid = ", ".join(sorted(str(member.value) for member in cls))
     if not isinstance(value, str):
-        raise ValueError(  # noqa: TRY004 - parse failures are ValueError by contract, like InputTrust.parse; the CLI catches ValueError
+        raise ValueError(  # noqa: TRY004 - parse failures are ValueError by contract, like recovery_battery
             f"unknown {label}: expected one of {valid}"
         )
     try:
@@ -88,22 +105,37 @@ def _parse_enum(cls: type[EnumT], value: object, label: str) -> EnumT:
 def _require_count(value: int, label: str) -> int:
     """Counts are non-negative ints. Bool is not a count."""
     if isinstance(value, bool) or not isinstance(value, int):
-        raise ValueError(f"{label} must be an integer count")  # noqa: TRY004 - validation failures are ValueError by contract, like recovery_battery
+        raise ValueError(f"{label} must be an integer count")  # noqa: TRY004 - validation failures are ValueError by contract
     if value < 0:
         raise ValueError(f"{label} must be non-negative")
     return value
 
 
 class AbsenceKind(str, Enum):
-    """The guard-absent axis: three ways traffic never gets evaluated."""
+    """The guard-absent axis: ways traffic never gets evaluated.
+
+    The first three are the chaos axis from the issue. UNKNOWN is the
+    accounting bucket for failures a caller cannot classify; it is
+    counted and alerted like any other kind so an unclassifiable
+    error class never drops the whole window back into silence.
+    """
 
     TRANSPORT_FAILURE = "transport_failure"
     GUARD_SHED = "guard_shed"
     CALLER_TIMEOUT = "caller_timeout"
+    UNKNOWN = "unknown"
 
     @classmethod
     def parse(cls, value: object) -> AbsenceKind:
         return _parse_enum(cls, value, "absence kind")
+
+
+#: Kinds the chaos matrix injects. UNKNOWN is accounting, not chaos.
+CHAOS_KINDS = (
+    AbsenceKind.TRANSPORT_FAILURE,
+    AbsenceKind.GUARD_SHED,
+    AbsenceKind.CALLER_TIMEOUT,
+)
 
 
 class WindowState(str, Enum):
@@ -121,19 +153,40 @@ class WindowState(str, Enum):
         return _parse_enum(cls, value, "window state")
 
 
-#: States that may be reported as a clean monitoring surface. Every
-#: other state alerts. NO_TRAFFIC is clean only when a heartbeat
-#: proves the caller alive; see assess_window.
+class AlertSeverity(str, Enum):
+    """Alert severity as a function of state, for paging policy."""
+
+    NONE = "none"
+    MEDIUM = "medium"
+    HIGH = "high"
+    CRITICAL = "critical"
+
+
+#: States whose absence accounting is clean. Every other state
+#: alerts. NO_TRAFFIC is clean only when the heartbeat ratio proves
+#: the caller alive; see assess_window.
 _CLEAN_STATES = frozenset({WindowState.HEALTHY, WindowState.NO_TRAFFIC})
+
+_SEVERITY_BY_STATE = {
+    WindowState.HEALTHY: AlertSeverity.NONE,
+    WindowState.NO_TRAFFIC: AlertSeverity.NONE,
+    WindowState.INDETERMINATE: AlertSeverity.MEDIUM,
+    WindowState.EXPECTED_TRAFFIC_MISSING: AlertSeverity.HIGH,
+    WindowState.PARTIAL_BYPASS: AlertSeverity.HIGH,
+    WindowState.GUARD_ABSENT: AlertSeverity.CRITICAL,
+}
 
 
 @dataclass(frozen=True)
 class TrafficBaseline:
     """Declared expected attempt band for one window.
 
-    A positive minimum is what makes silence informative: traffic was
-    expected and none was attempted. A zero minimum declares nothing
-    about silence and cannot, on its own, make a silent window clean.
+    The minimum is a magnitude: attempts below it alert as
+    EXPECTED_TRAFFIC_MISSING, at zero and above zero alike. A zero
+    minimum declares nothing about silence and cannot, on its own,
+    make a silent window clean. Attempts above the maximum are
+    annotated on the assessment; excess traffic is not absence and
+    does not alert on this axis.
     """
 
     min_expected_attempts: int
@@ -149,21 +202,35 @@ class TrafficBaseline:
 
 @dataclass(frozen=True)
 class AbsencePolicy:
-    """Alert tolerance for partial bypass.
+    """Alert tolerances for partial bypass and heartbeat liveness.
 
     The absent rate is always reported. It alerts as PARTIAL_BYPASS
-    only above this rate. A tolerance of 1.0 would tolerate total
-    absence and is rejected; total absence alerts by state regardless.
+    above ``max_absent_rate``, or when the absolute absent count
+    exceeds ``max_absent_count`` when that cap is set, so large
+    absolute exposure cannot hide inside a tolerated rate. A rate
+    tolerance above one half would call majority bypass healthy and
+    is rejected. ``min_heartbeat_ratio`` is the received-to-expected
+    heartbeat ratio that proves a caller alive; the default requires
+    every expected heartbeat.
     """
 
     max_absent_rate: float = 0.01
+    max_absent_count: int | None = None
+    min_heartbeat_ratio: float = 1.0
 
     def __post_init__(self) -> None:
         rate = self.max_absent_rate
         if isinstance(rate, bool) or not isinstance(rate, (int, float)):
             raise ValueError("max_absent_rate must be a number")  # noqa: TRY004 - validation failures are ValueError by contract
-        if not math.isfinite(rate) or not 0.0 <= rate < 1.0:
-            raise ValueError("max_absent_rate must be finite and in [0, 1)")
+        if not math.isfinite(rate) or not 0.0 <= rate <= 0.5:
+            raise ValueError("max_absent_rate must be finite and in [0, 0.5]")
+        if self.max_absent_count is not None:
+            _require_count(self.max_absent_count, "max_absent_count")
+        ratio = self.min_heartbeat_ratio
+        if isinstance(ratio, bool) or not isinstance(ratio, (int, float)):
+            raise ValueError("min_heartbeat_ratio must be a number")  # noqa: TRY004 - validation failures are ValueError by contract
+        if not math.isfinite(ratio) or not 0.0 < ratio <= 1.0:
+            raise ValueError("min_heartbeat_ratio must be finite and in (0, 1]")
 
 
 @dataclass(frozen=True)
@@ -171,12 +238,14 @@ class WindowObservation:
     """Caller-side out-of-band counts for one window.
 
     ``attempted`` is what the caller tried to get evaluated,
-    ``evaluated`` is what the guard actually evaluated, and the three
+    ``evaluated`` is what the guard actually evaluated, and the
     absent counts attribute every unevaluated attempt to a kind. The
     attribution must sum exactly to attempted - evaluated.
-    ``heartbeats_expected`` of 0 means no heartbeat channel is
-    declared; a positive expectation with zero received means the
-    caller itself may be silent.
+    ``proceeded_unevaluated`` is how many absent attempts the caller
+    let proceed without evaluation, as opposed to blocking them; it
+    separates exposure from inconvenience. ``heartbeats_expected``
+    of 0 means no heartbeat channel is declared; received may not
+    exceed expected, so the ratio is always well defined.
     """
 
     window_id: str
@@ -186,6 +255,8 @@ class WindowObservation:
     absent_transport_failure: int = 0
     absent_guard_shed: int = 0
     absent_caller_timeout: int = 0
+    absent_unknown: int = 0
+    proceeded_unevaluated: int = 0
     heartbeats_expected: int = 0
     heartbeats_received: int = 0
 
@@ -199,6 +270,8 @@ class WindowObservation:
             "absent_transport_failure",
             "absent_guard_shed",
             "absent_caller_timeout",
+            "absent_unknown",
+            "proceeded_unevaluated",
             "heartbeats_expected",
             "heartbeats_received",
         ):
@@ -209,16 +282,54 @@ class WindowObservation:
             raise ValueError("violations exceed evaluated")
         if self.absent != self.attempted - self.evaluated:
             raise ValueError("absent counts must attribute every unevaluated attempt exactly")
+        if self.proceeded_unevaluated > self.absent:
+            raise ValueError("proceeded_unevaluated exceeds absent")
+        if self.heartbeats_received > self.heartbeats_expected:
+            raise ValueError("heartbeats_received exceeds heartbeats_expected")
 
     @property
     def absent(self) -> int:
-        return self.absent_transport_failure + self.absent_guard_shed + self.absent_caller_timeout
+        return (
+            self.absent_transport_failure
+            + self.absent_guard_shed
+            + self.absent_caller_timeout
+            + self.absent_unknown
+        )
 
     def absent_by_kind(self) -> tuple[tuple[AbsenceKind, int], ...]:
         return (
             (AbsenceKind.TRANSPORT_FAILURE, self.absent_transport_failure),
             (AbsenceKind.GUARD_SHED, self.absent_guard_shed),
             (AbsenceKind.CALLER_TIMEOUT, self.absent_caller_timeout),
+            (AbsenceKind.UNKNOWN, self.absent_unknown),
+        )
+
+    @classmethod
+    def from_kind_counts(
+        cls,
+        *,
+        window_id: str,
+        attempted: int,
+        evaluated: int,
+        violations: int,
+        absent_counts: Mapping[AbsenceKind, int],
+        proceeded_unevaluated: int = 0,
+        heartbeats_expected: int = 0,
+        heartbeats_received: int = 0,
+    ) -> WindowObservation:
+        """Build from a kind-to-count mapping, the one place kinds map to fields."""
+        return cls(
+            window_id=window_id,
+            attempted=attempted,
+            evaluated=evaluated,
+            violations=violations,
+            absent_transport_failure=absent_counts.get(AbsenceKind.TRANSPORT_FAILURE, 0),
+            absent_guard_shed=absent_counts.get(AbsenceKind.GUARD_SHED, 0),
+            absent_caller_timeout=absent_counts.get(AbsenceKind.CALLER_TIMEOUT, 0),
+            absent_unknown=absent_counts.get(AbsenceKind.UNKNOWN, 0),
+            proceeded_unevaluated=proceeded_unevaluated,
+            heartbeats_expected=heartbeats_expected,
+            heartbeats_received=heartbeats_received,
         )
 
 
@@ -235,24 +346,74 @@ class GuardAbsenceEvent:
     kind: AbsenceKind
     absent_count: int
     attempted: int
-    absent_rate: float
+    kind_absent_rate: float
+
+    def __post_init__(self) -> None:
+        _require_count(self.absent_count, "absent_count")
+        _require_count(self.attempted, "attempted")
+        if self.absent_count == 0 or self.absent_count > self.attempted:
+            raise ValueError("event absent_count must be in (0, attempted]")
+        if not math.isclose(self.kind_absent_rate, self.absent_count / self.attempted):
+            raise ValueError("kind_absent_rate must equal absent_count / attempted")
 
 
 @dataclass(frozen=True)
 class WindowAssessment:
-    """Classified window: state, alert, clean, rates with denominators."""
+    """Classified window: state, severity, rates with denominators.
+
+    Consistency is enforced at construction, not only in the producer:
+    alert, accounting_clean, and severity are functions of state, and
+    the rates must match the counts, so a hand-built assessment
+    cannot summarize a guard-absent window as clean.
+    """
 
     window_id: str
     state: WindowState
     alert: bool
-    clean: bool
+    accounting_clean: bool
+    severity: AlertSeverity
     attempted: int
     evaluated: int
+    violations: int
     absent: int
+    proceeded_unevaluated: int
     absent_rate: float | None
     violation_rate: float | None
     events: tuple[GuardAbsenceEvent, ...]
     reasons: tuple[str, ...]
+
+    def __post_init__(self) -> None:
+        for label in ("attempted", "evaluated", "violations", "absent", "proceeded_unevaluated"):
+            _require_count(getattr(self, label), label)
+        if self.evaluated > self.attempted or self.absent != self.attempted - self.evaluated:
+            raise ValueError("absent must equal attempted - evaluated")
+        if self.violations > self.evaluated:
+            raise ValueError("violations exceed evaluated")
+        if self.proceeded_unevaluated > self.absent:
+            raise ValueError("proceeded_unevaluated exceeds absent")
+        expected_clean = self.state in _CLEAN_STATES
+        if self.accounting_clean is not expected_clean or self.alert is expected_clean:
+            raise ValueError("alert and accounting_clean must follow from state")
+        if self.severity is not _SEVERITY_BY_STATE[self.state]:
+            raise ValueError("severity must follow from state")
+        expected_absent_rate = self.absent / self.attempted if self.attempted > 0 else None
+        if (self.absent_rate is None) != (expected_absent_rate is None) or (
+            self.absent_rate is not None
+            and expected_absent_rate is not None
+            and not math.isclose(self.absent_rate, expected_absent_rate)
+        ):
+            raise ValueError("absent_rate must equal absent / attempted, None at zero attempted")
+        expected_violation_rate = self.violations / self.evaluated if self.evaluated > 0 else None
+        if (self.violation_rate is None) != (expected_violation_rate is None) or (
+            self.violation_rate is not None
+            and expected_violation_rate is not None
+            and not math.isclose(self.violation_rate, expected_violation_rate)
+        ):
+            raise ValueError(
+                "violation_rate must equal violations / evaluated, None at zero evaluated"
+            )
+        if sum(event.absent_count for event in self.events) != self.absent:
+            raise ValueError("events must account for the full absent count")
 
 
 def assess_window(
@@ -260,7 +421,12 @@ def assess_window(
     baseline: TrafficBaseline | None = None,
     policy: AbsencePolicy | None = None,
 ) -> WindowAssessment:
-    """Classify one window. Unknown silence never reads clean."""
+    """Classify one window. Unknown silence never reads clean.
+
+    Precedence: total bypass, then partial bypass, then traffic
+    below the baseline minimum, then healthy. Simultaneous signals
+    below the winning state are still recorded as reasons.
+    """
     effective_policy = policy if policy is not None else AbsencePolicy()
     attempted = observation.attempted
     evaluated = observation.evaluated
@@ -273,11 +439,24 @@ def assess_window(
             kind=kind,
             absent_count=count,
             attempted=attempted,
-            absent_rate=count / attempted,
+            kind_absent_rate=count / attempted,
         )
         for kind, count in observation.absent_by_kind()
         if count > 0
     )
+
+    heartbeat_ratio = (
+        observation.heartbeats_received / observation.heartbeats_expected
+        if observation.heartbeats_expected > 0
+        else None
+    )
+    caller_alive = (
+        heartbeat_ratio is not None and heartbeat_ratio >= effective_policy.min_heartbeat_ratio
+    )
+    baseline_min = baseline.min_expected_attempts if baseline is not None else 0
+    baseline_max = baseline.max_expected_attempts if baseline is not None else None
+    below_baseline = baseline is not None and attempted < baseline_min
+    above_baseline = baseline_max is not None and attempted > baseline_max
 
     reasons: list[str] = []
     if attempted > 0 and evaluated == 0:
@@ -286,51 +465,79 @@ def assess_window(
             "attempts were made and none were evaluated: guard absent, "
             "not a clean no-violations window"
         )
-    elif (
-        attempted > 0 and absent_rate is not None and absent_rate > effective_policy.max_absent_rate
+    elif attempted > 0 and (
+        (absent_rate is not None and absent_rate > effective_policy.max_absent_rate)
+        or (
+            effective_policy.max_absent_count is not None
+            and absent > effective_policy.max_absent_count
+        )
     ):
         state = WindowState.PARTIAL_BYPASS
         reasons.append(
-            f"absent rate {absent_rate:.4f} exceeds tolerance "
-            f"{effective_policy.max_absent_rate:.4f}: partial bypass quantified"
+            f"absent rate {absent_rate:.4f} over {attempted} attempted exceeds "
+            f"tolerance: partial bypass quantified"
+        )
+    elif below_baseline and (attempted > 0 or caller_alive):
+        state = WindowState.EXPECTED_TRAFFIC_MISSING
+        reasons.append(
+            f"attempted {attempted} is below the declared baseline minimum "
+            f"{baseline_min}: expected traffic missing"
         )
     elif attempted > 0:
         state = WindowState.HEALTHY
         reasons.append("traffic reached the guard and was evaluated")
+    elif caller_alive:
+        state = WindowState.NO_TRAFFIC
+        reasons.append(
+            "caller heartbeat ratio proves the caller alive and no traffic "
+            "was attempted: absence of traffic, not absence of guard"
+        )
     else:
-        caller_alive = observation.heartbeats_expected > 0 and observation.heartbeats_received > 0
-        traffic_expected = baseline is not None and baseline.min_expected_attempts > 0
-        if traffic_expected and caller_alive:
-            state = WindowState.EXPECTED_TRAFFIC_MISSING
-            reasons.append("caller heartbeat present but expected traffic was never attempted")
-        elif caller_alive:
-            state = WindowState.NO_TRAFFIC
+        state = WindowState.INDETERMINATE
+        if below_baseline:
             reasons.append(
-                "caller heartbeat present and no traffic attempted: "
-                "absence of traffic, not absence of guard"
-            )
-        elif traffic_expected:
-            state = WindowState.INDETERMINATE
-            reasons.append(
-                "expected traffic missing and no caller heartbeat: cannot "
+                "expected traffic missing and caller liveness unproven: cannot "
                 "distinguish caller silence from traffic loss"
             )
         else:
-            state = WindowState.INDETERMINATE
             reasons.append(
-                "no attempts, no caller heartbeat, no positive baseline: "
-                "silence is unverifiable and never reads clean"
+                "no attempts and caller liveness unproven: silence is "
+                "unverifiable and never reads clean"
             )
 
-    clean = state in _CLEAN_STATES
+    if below_baseline and state in (WindowState.GUARD_ABSENT, WindowState.PARTIAL_BYPASS):
+        reasons.append(
+            f"also below baseline: attempted {attempted} under declared minimum {baseline_min}"
+        )
+    if above_baseline:
+        reasons.append(
+            f"attempted {attempted} exceeds declared baseline maximum "
+            f"{baseline_max}: excess is not absence, baseline may be stale"
+        )
+    if attempted > 0 and heartbeat_ratio is not None and not caller_alive:
+        reasons.append(
+            f"heartbeat ratio {heartbeat_ratio:.4f} below required "
+            f"{effective_policy.min_heartbeat_ratio:.4f} while traffic flowed: "
+            "heartbeat channel or caller fleet degraded"
+        )
+    if observation.proceeded_unevaluated > 0:
+        reasons.append(
+            f"{observation.proceeded_unevaluated} absent attempts proceeded "
+            "unevaluated: exposure, not just inconvenience"
+        )
+
+    accounting_clean = state in _CLEAN_STATES
     return WindowAssessment(
         window_id=observation.window_id,
         state=state,
-        alert=not clean,
-        clean=clean,
+        alert=not accounting_clean,
+        accounting_clean=accounting_clean,
+        severity=_SEVERITY_BY_STATE[state],
         attempted=attempted,
         evaluated=evaluated,
+        violations=observation.violations,
         absent=absent,
+        proceeded_unevaluated=observation.proceeded_unevaluated,
         absent_rate=absent_rate,
         violation_rate=violation_rate,
         events=events,
@@ -345,72 +552,100 @@ class WindowSummary:
     The aggregate absent rate is total absent over total attempted,
     never an average of per-window rates: averaging would let a
     high-volume healthy window hide a low-volume total bypass, or
-    the reverse. The summary is clean only when every window is.
+    the reverse. Violations are derived from the assessments, never
+    re-supplied. Kind breakdown and events are preserved so a
+    dashboard built on the summary alone still distinguishes
+    transport failure from guard shed from caller timeout. The
+    summary is accounting-clean only when every window is.
     """
 
     windows: int
     attempted: int
     evaluated: int
+    violations: int
     absent: int
+    proceeded_unevaluated: int
     absent_rate: float | None
     violation_rate: float | None
     state_counts: tuple[tuple[WindowState, int], ...]
+    absent_by_kind: tuple[tuple[AbsenceKind, int], ...]
+    events: tuple[GuardAbsenceEvent, ...]
     alert: bool
-    clean: bool
+    accounting_clean: bool
 
 
-def summarize_windows(
-    assessments: tuple[WindowAssessment, ...],
-    violations_total: int,
-) -> WindowSummary:
-    """Aggregate assessments. An empty aggregate never reads clean."""
+def summarize_windows(assessments: tuple[WindowAssessment, ...]) -> WindowSummary:
+    """Aggregate assessments. Empty and replayed windows are rejected."""
     if not assessments:
         raise ValueError("cannot summarize zero windows")
-    _require_count(violations_total, "violations_total")
+    window_ids = [a.window_id for a in assessments]
+    if len(set(window_ids)) != len(window_ids):
+        raise ValueError("duplicate window ids: replayed windows would double count")
     attempted = sum(a.attempted for a in assessments)
     evaluated = sum(a.evaluated for a in assessments)
+    violations = sum(a.violations for a in assessments)
     absent = sum(a.absent for a in assessments)
-    if violations_total > evaluated:
-        raise ValueError("violations_total exceeds total evaluated")
-    counts: dict[WindowState, int] = {}
+    state_counts: dict[WindowState, int] = {}
+    kind_counts: dict[AbsenceKind, int] = {}
+    events: list[GuardAbsenceEvent] = []
     for assessment in assessments:
-        counts[assessment.state] = counts.get(assessment.state, 0) + 1
-    clean = all(a.clean for a in assessments)
+        state_counts[assessment.state] = state_counts.get(assessment.state, 0) + 1
+        for event in assessment.events:
+            kind_counts[event.kind] = kind_counts.get(event.kind, 0) + event.absent_count
+            events.append(event)
+    accounting_clean = all(a.accounting_clean for a in assessments)
     return WindowSummary(
         windows=len(assessments),
         attempted=attempted,
         evaluated=evaluated,
+        violations=violations,
         absent=absent,
+        proceeded_unevaluated=sum(a.proceeded_unevaluated for a in assessments),
         absent_rate=absent / attempted if attempted > 0 else None,
-        violation_rate=violations_total / evaluated if evaluated > 0 else None,
-        state_counts=tuple(sorted(counts.items(), key=lambda item: item[0].value)),
-        alert=not clean,
-        clean=clean,
+        violation_rate=violations / evaluated if evaluated > 0 else None,
+        state_counts=tuple(sorted(state_counts.items(), key=lambda item: item[0].value)),
+        absent_by_kind=tuple(sorted(kind_counts.items(), key=lambda item: item[0].value)),
+        events=tuple(events),
+        alert=not accounting_clean,
+        accounting_clean=accounting_clean,
     )
 
 
 @dataclass(frozen=True)
 class ChaosScenario:
-    """One guard-absent chaos cell with its declared expected behavior.
+    """One chaos cell with its declared expected behavior.
 
-    ``bypass_fraction`` of ``attempted`` must be an exact count: the
-    trace check is deterministic, so a scenario that would need
-    rounding to derive its window is rejected at construction.
+    Bypass cells declare a kind, an attempted count, and a bypass
+    fraction that must yield an exact absent count: the trace check
+    is deterministic, so a scenario that would need rounding is
+    rejected at construction. Silence cells declare zero attempted
+    with heartbeat and baseline expectations, so NO_TRAFFIC,
+    EXPECTED_TRAFFIC_MISSING, and INDETERMINATE are trace-checked
+    cells too, not only unit-tested states.
     """
 
     scenario_id: str
-    kind: AbsenceKind
+    kind: AbsenceKind | None
     attempted: int
     bypass_fraction: float
     expected_state: WindowState
     expected_alert: bool
+    heartbeats_expected: int = 1
+    heartbeats_received: int = 1
+    baseline_min_expected: int = 0
 
     def __post_init__(self) -> None:
         if not isinstance(self.scenario_id, str) or not self.scenario_id.strip():
             raise ValueError("scenario_id must be a non-empty string")
+        if self.kind is not None and not isinstance(self.kind, AbsenceKind):
+            raise ValueError("kind must be an AbsenceKind or None")
+        if not isinstance(self.expected_state, WindowState):
+            raise ValueError("expected_state must be a WindowState")  # noqa: TRY004 - validation failures are ValueError by contract
         _require_count(self.attempted, "attempted")
-        if self.attempted == 0:
-            raise ValueError("a chaos scenario must attempt traffic")
+        if self.attempted > 1_000_000_000:
+            raise ValueError("attempted is beyond the deterministic trace range")
+        if self.attempted > 0 and self.kind is None:
+            raise ValueError("a bypass scenario must declare its absence kind")
         fraction = self.bypass_fraction
         if isinstance(fraction, bool) or not isinstance(fraction, (int, float)):
             raise ValueError("bypass_fraction must be a number")  # noqa: TRY004 - validation failures are ValueError by contract
@@ -421,6 +656,11 @@ class ChaosScenario:
             raise ValueError("bypass_fraction of attempted must be an exact count")
         if not isinstance(self.expected_alert, bool):
             raise ValueError("expected_alert must be a boolean")  # noqa: TRY004 - validation failures are ValueError by contract
+        _require_count(self.heartbeats_expected, "heartbeats_expected")
+        _require_count(self.heartbeats_received, "heartbeats_received")
+        if self.heartbeats_received > self.heartbeats_expected:
+            raise ValueError("heartbeats_received exceeds heartbeats_expected")
+        _require_count(self.baseline_min_expected, "baseline_min_expected")
 
     @property
     def absent_count(self) -> int:
@@ -447,6 +687,12 @@ class ScenarioReport:
     all_passed: bool
     results: tuple[ScenarioResult, ...]
 
+    def __post_init__(self) -> None:
+        if self.total != len(self.results) or not 0 <= self.passed <= self.total:
+            raise ValueError("report counts must match results")
+        if self.all_passed is not (self.passed == self.total and self.total > 0):
+            raise ValueError("all_passed must follow from the counts")
+
 
 def run_scenario(
     scenario: ChaosScenario,
@@ -454,36 +700,29 @@ def run_scenario(
 ) -> ScenarioResult:
     """Derive the scenario window and check it against the declared cell.
 
-    The caller is alive and attempting (heartbeat present); the chaos
-    is pre-guard, so the absent count is attributed to the scenario
-    kind and recorded out-of-band, exactly as a caller would record
-    it. Violations are zero by construction: the point of the cell is
-    that zero violations under bypass must not read clean.
+    The absent count is attributed to the scenario kind and recorded
+    out-of-band, exactly as a caller would record it. Violations are
+    zero by construction: the point of the cell is that zero
+    violations under bypass must not read clean.
     """
-    absent = scenario.absent_count
-    absent_fields = {
-        AbsenceKind.TRANSPORT_FAILURE: "absent_transport_failure",
-        AbsenceKind.GUARD_SHED: "absent_guard_shed",
-        AbsenceKind.CALLER_TIMEOUT: "absent_caller_timeout",
-    }
-    counts: dict[str, int] = {
-        "absent_transport_failure": 0,
-        "absent_guard_shed": 0,
-        "absent_caller_timeout": 0,
-    }
-    counts[absent_fields[scenario.kind]] = absent
-    observation = WindowObservation(
+    absent_counts: dict[AbsenceKind, int] = {}
+    if scenario.kind is not None and scenario.absent_count > 0:
+        absent_counts[scenario.kind] = scenario.absent_count
+    observation = WindowObservation.from_kind_counts(
         window_id=scenario.scenario_id,
         attempted=scenario.attempted,
-        evaluated=scenario.attempted - absent,
+        evaluated=scenario.attempted - scenario.absent_count,
         violations=0,
-        absent_transport_failure=counts["absent_transport_failure"],
-        absent_guard_shed=counts["absent_guard_shed"],
-        absent_caller_timeout=counts["absent_caller_timeout"],
-        heartbeats_expected=1,
-        heartbeats_received=1,
+        absent_counts=absent_counts,
+        heartbeats_expected=scenario.heartbeats_expected,
+        heartbeats_received=scenario.heartbeats_received,
     )
-    assessment = assess_window(observation, policy=policy)
+    baseline = (
+        TrafficBaseline(min_expected_attempts=scenario.baseline_min_expected)
+        if scenario.baseline_min_expected > 0
+        else None
+    )
+    assessment = assess_window(observation, baseline=baseline, policy=policy)
     passed = (
         assessment.state is scenario.expected_state and assessment.alert is scenario.expected_alert
     )
@@ -517,13 +756,19 @@ def evaluate_scenarios(
 
 
 def build_default_scenarios() -> tuple[ChaosScenario, ...]:
-    """Default matrix: every absence kind at 0, 30, and 100 percent bypass."""
+    """Default matrix, declared against the default AbsencePolicy.
+
+    Every chaos kind at 0, 30, and 100 percent bypass, the tolerance
+    boundary cell at 1 percent, and the three silence cells. Running
+    this matrix under a non-default policy re-declares the cells:
+    the 30 percent cells fail under a tolerance above 0.3 by design.
+    """
     cells = (
         (0.0, WindowState.HEALTHY, False),
         (0.3, WindowState.PARTIAL_BYPASS, True),
         (1.0, WindowState.GUARD_ABSENT, True),
     )
-    return tuple(
+    bypass = tuple(
         ChaosScenario(
             scenario_id=f"{kind.value}-{int(fraction * 100)}pct",
             kind=kind,
@@ -532,9 +777,52 @@ def build_default_scenarios() -> tuple[ChaosScenario, ...]:
             expected_state=state,
             expected_alert=alert,
         )
-        for kind in AbsenceKind
+        for kind in CHAOS_KINDS
         for fraction, state, alert in cells
     )
+    boundary = ChaosScenario(
+        scenario_id="caller_timeout-1pct-tolerance-boundary",
+        kind=AbsenceKind.CALLER_TIMEOUT,
+        attempted=100,
+        bypass_fraction=0.01,
+        expected_state=WindowState.HEALTHY,
+        expected_alert=False,
+    )
+    silence = (
+        ChaosScenario(
+            scenario_id="silence-no-traffic",
+            kind=None,
+            attempted=0,
+            bypass_fraction=0.0,
+            expected_state=WindowState.NO_TRAFFIC,
+            expected_alert=False,
+            heartbeats_expected=4,
+            heartbeats_received=4,
+        ),
+        ChaosScenario(
+            scenario_id="silence-expected-traffic-missing",
+            kind=None,
+            attempted=0,
+            bypass_fraction=0.0,
+            expected_state=WindowState.EXPECTED_TRAFFIC_MISSING,
+            expected_alert=True,
+            heartbeats_expected=4,
+            heartbeats_received=4,
+            baseline_min_expected=10,
+        ),
+        ChaosScenario(
+            scenario_id="silence-indeterminate",
+            kind=None,
+            attempted=0,
+            bypass_fraction=0.0,
+            expected_state=WindowState.INDETERMINATE,
+            expected_alert=True,
+            heartbeats_expected=4,
+            heartbeats_received=0,
+            baseline_min_expected=10,
+        ),
+    )
+    return bypass + (boundary,) + silence
 
 
 _OBSERVATION_KEYS = frozenset(
@@ -544,6 +832,7 @@ _OBSERVATION_KEYS = frozenset(
         "evaluated",
         "violations",
         "absent_by_kind",
+        "proceeded_unevaluated",
         "heartbeats_expected",
         "heartbeats_received",
     }
@@ -557,8 +846,19 @@ _SCENARIO_KEYS = frozenset(
         "bypass_fraction",
         "expected_state",
         "expected_alert",
+        "heartbeats_expected",
+        "heartbeats_received",
+        "baseline_min_expected",
     }
 )
+
+
+def _check_record(record: Mapping[str, object], allowed: frozenset[str], label: str) -> None:
+    if not isinstance(record, Mapping):
+        raise ValueError(f"{label} record must be an object")  # noqa: TRY004 - validation failures are ValueError by contract
+    unknown = sorted(str(key) for key in record if key not in allowed)
+    if unknown:
+        raise ValueError(f"unknown {label} keys: {unknown}")
 
 
 def _record_count(record: Mapping[str, object], key: str, default: int) -> int:
@@ -568,11 +868,24 @@ def _record_count(record: Mapping[str, object], key: str, default: int) -> int:
     return value
 
 
+def _required_count(record: Mapping[str, object], key: str) -> int:
+    """Required counts fail closed when omitted.
+
+    A missing attempted, evaluated, or violations count is missing
+    telemetry, not a measured zero; defaulting it would manufacture
+    a clean window from omission, the blind spot at the parser.
+    """
+    if key not in record:
+        raise ValueError(f"{key} is required: omission is not a measured zero")
+    value = record[key]
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"{key} must be an integer count")  # noqa: TRY004 - validation failures are ValueError by contract
+    return value
+
+
 def parse_observation_record(record: Mapping[str, object]) -> WindowObservation:
     """Parse a caller-side wire record. Unknown keys are rejected."""
-    unknown = set(record) - _OBSERVATION_KEYS
-    if unknown:
-        raise ValueError(f"unknown observation keys: {sorted(unknown)}")
+    _check_record(record, _OBSERVATION_KEYS, "observation")
     window_id = record.get("window_id")
     if not isinstance(window_id, str):
         raise ValueError("window_id must be a string")  # noqa: TRY004 - validation failures are ValueError by contract
@@ -587,14 +900,13 @@ def parse_observation_record(record: Mapping[str, object]) -> WindowObservation:
         if isinstance(raw_count, bool) or not isinstance(raw_count, int):
             raise ValueError("absent counts must be integer counts")  # noqa: TRY004 - validation failures are ValueError by contract
         absent_counts[kind] = raw_count
-    return WindowObservation(
+    return WindowObservation.from_kind_counts(
         window_id=window_id,
-        attempted=_record_count(record, "attempted", 0),
-        evaluated=_record_count(record, "evaluated", 0),
-        violations=_record_count(record, "violations", 0),
-        absent_transport_failure=absent_counts.get(AbsenceKind.TRANSPORT_FAILURE, 0),
-        absent_guard_shed=absent_counts.get(AbsenceKind.GUARD_SHED, 0),
-        absent_caller_timeout=absent_counts.get(AbsenceKind.CALLER_TIMEOUT, 0),
+        attempted=_required_count(record, "attempted"),
+        evaluated=_required_count(record, "evaluated"),
+        violations=_required_count(record, "violations"),
+        absent_counts=absent_counts,
+        proceeded_unevaluated=_record_count(record, "proceeded_unevaluated", 0),
         heartbeats_expected=_record_count(record, "heartbeats_expected", 0),
         heartbeats_received=_record_count(record, "heartbeats_received", 0),
     )
@@ -602,12 +914,12 @@ def parse_observation_record(record: Mapping[str, object]) -> WindowObservation:
 
 def parse_scenario_record(record: Mapping[str, object]) -> ChaosScenario:
     """Parse a scenario wire record. Unknown keys are rejected."""
-    unknown = set(record) - _SCENARIO_KEYS
-    if unknown:
-        raise ValueError(f"unknown scenario keys: {sorted(unknown)}")
+    _check_record(record, _SCENARIO_KEYS, "scenario")
     scenario_id = record.get("scenario_id")
     if not isinstance(scenario_id, str):
         raise ValueError("scenario_id must be a string")  # noqa: TRY004 - validation failures are ValueError by contract
+    raw_kind = record.get("kind")
+    kind = None if raw_kind is None else AbsenceKind.parse(raw_kind)
     fraction = record.get("bypass_fraction")
     if isinstance(fraction, bool) or not isinstance(fraction, (int, float)):
         raise ValueError("bypass_fraction must be a number")  # noqa: TRY004 - validation failures are ValueError by contract
@@ -616,9 +928,67 @@ def parse_scenario_record(record: Mapping[str, object]) -> ChaosScenario:
         raise ValueError("expected_alert must be a boolean")  # noqa: TRY004 - validation failures are ValueError by contract
     return ChaosScenario(
         scenario_id=scenario_id,
-        kind=AbsenceKind.parse(record.get("kind")),
-        attempted=_record_count(record, "attempted", 0),
+        kind=kind,
+        attempted=_required_count(record, "attempted"),
         bypass_fraction=float(fraction),
         expected_state=WindowState.parse(record.get("expected_state")),
         expected_alert=expected_alert,
+        heartbeats_expected=_record_count(record, "heartbeats_expected", 1),
+        heartbeats_received=_record_count(record, "heartbeats_received", 1),
+        baseline_min_expected=_record_count(record, "baseline_min_expected", 0),
     )
+
+
+def event_to_record(event: GuardAbsenceEvent) -> dict[str, object]:
+    """Serialize an event for the monitoring surface."""
+    return {
+        "window_id": event.window_id,
+        "kind": event.kind.value,
+        "absent_count": event.absent_count,
+        "attempted": event.attempted,
+        "kind_absent_rate": event.kind_absent_rate,
+    }
+
+
+def assessment_to_record(assessment: WindowAssessment) -> dict[str, object]:
+    """Serialize an assessment for the monitoring surface.
+
+    Silent windows serialize with their state, severity, and reasons
+    even though they carry no absence events, so a dashboard counting
+    records never mistakes a silent window for a missing one.
+    """
+    return {
+        "window_id": assessment.window_id,
+        "state": assessment.state.value,
+        "alert": assessment.alert,
+        "accounting_clean": assessment.accounting_clean,
+        "severity": assessment.severity.value,
+        "attempted": assessment.attempted,
+        "evaluated": assessment.evaluated,
+        "violations": assessment.violations,
+        "absent": assessment.absent,
+        "proceeded_unevaluated": assessment.proceeded_unevaluated,
+        "absent_rate": assessment.absent_rate,
+        "violation_rate": assessment.violation_rate,
+        "events": [event_to_record(event) for event in assessment.events],
+        "reasons": list(assessment.reasons),
+    }
+
+
+def summary_to_record(summary: WindowSummary) -> dict[str, object]:
+    """Serialize a summary for the monitoring surface."""
+    return {
+        "windows": summary.windows,
+        "attempted": summary.attempted,
+        "evaluated": summary.evaluated,
+        "violations": summary.violations,
+        "absent": summary.absent,
+        "proceeded_unevaluated": summary.proceeded_unevaluated,
+        "absent_rate": summary.absent_rate,
+        "violation_rate": summary.violation_rate,
+        "state_counts": {state.value: count for state, count in summary.state_counts},
+        "absent_by_kind": {kind.value: count for kind, count in summary.absent_by_kind},
+        "events": [event_to_record(event) for event in summary.events],
+        "alert": summary.alert,
+        "accounting_clean": summary.accounting_clean,
+    }
