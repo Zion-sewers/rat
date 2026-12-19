@@ -50,15 +50,15 @@ Boundaries, stated plainly:
   token) is not checked: a three-character fragment matches ordinary
   words too often to distinguish leak from language. Callers must
   declare a longer distinctive fragment when one exists.
-- Template vocabulary (the fixed template's own words and the
-  category phrases) is excluded from per-token needles: ordinary
-  evidence containing the word "policy" or "tool" still gets a safe
-  refusal, because those words in the output are the template's, not
-  the evidence's. The whole evidence string is always checked, so a
-  verbatim trigger phrase is a leak even when its individual words
-  are template vocabulary. Evidence that merely names the rule id or
-  category is likewise not a leak: the output carries those by
-  design.
+- In :func:`reject`, template vocabulary and rule/category naming
+  are excluded from evidence needles: ordinary evidence containing
+  the word "policy", or naming the fired rule, still gets a safe
+  refusal, because those words in the rendered template are the
+  template's, not the evidence's. :func:`check_rejection` on
+  candidate text is strict instead: no needle is dropped, so a
+  candidate containing declared evidence verbatim is always a leak,
+  even when the evidence names the rule. The template path knows
+  exactly what it emitted; a candidate text does not get that trust.
 - Rule ids are closed-shape UPPER_SNAKE codes, matching the problem
   codes the gateway already emits, so a rule id cannot itself be a
   free-text channel for evidence.
@@ -280,16 +280,21 @@ def _normalize(text: str) -> str:
 
 
 def _evidence_needles(
-    evidence: tuple[str, ...], rule_id: str, category: PolicyCategory
+    evidence: tuple[str, ...],
+    rule_id: str,
+    category: PolicyCategory,
+    *,
+    drop_by_design: bool,
 ) -> tuple[str, ...]:
     """Normalized forms that must not appear: each string whole, and
     each significant token, so a leaked fragment is still a leak.
 
-    Needles contained in the rule id or category phrase are dropped:
-    the output carries those by design, so ordinary evidence naming
-    the rule ("trust denied" under TRUST_DENIED) is not a leak.
+    With ``drop_by_design`` (the template path in :func:`reject`),
+    needles contained in the rule id, category phrase, or template
+    vocabulary are dropped: the rendered template carries those by
+    design. Without it (candidate text), every needle counts.
     """
-    by_design = (_normalize(rule_id), _normalize(category.phrase))
+    by_design = (_normalize(rule_id), _normalize(category.phrase)) if drop_by_design else ()
     needles: list[str] = []
     for item in evidence:
         whole = _normalize(item)
@@ -299,7 +304,7 @@ def _evidence_needles(
         for token in re.findall(r"[^\W_]+", folded):
             if (
                 len(token) >= _MIN_EVIDENCE_LEN
-                and token not in _TEMPLATE_VOCABULARY
+                and not (drop_by_design and token in _TEMPLATE_VOCABULARY)
                 and not any(token in span for span in by_design)
             ):
                 needles.append(token)
@@ -316,6 +321,18 @@ def check_rejection(
     rule_id: str,
     category: PolicyCategory,
     evidence: tuple[str, ...] = (),
+) -> RejectionCheck:
+    """Strict post-check for candidate rejection text (see _check_rejection)."""
+    return _check_rejection(text, rule_id, category, evidence, drop_by_design=False)
+
+
+def _check_rejection(
+    text: str,
+    rule_id: str,
+    category: PolicyCategory,
+    evidence: tuple[str, ...],
+    *,
+    drop_by_design: bool,
 ) -> RejectionCheck:
     """Run the deterministic post-checks on a candidate rejection text.
 
@@ -337,7 +354,10 @@ def check_rejection(
     if category.phrase not in text.casefold():
         violations.append(RejectionViolation.MISSING_POLICY_CATEGORY)
     normalized = _normalize(text)
-    if any(needle in normalized for needle in _evidence_needles(evidence, rule_id, category)):
+    if any(
+        needle in normalized
+        for needle in _evidence_needles(evidence, rule_id, category, drop_by_design=drop_by_design)
+    ):
         violations.append(RejectionViolation.EVIDENCE_LEAK)
     if _INTERNAL_DETAIL.search(text):
         violations.append(RejectionViolation.INTERNAL_DETAIL)
@@ -373,7 +393,7 @@ def reject(
         raise TypeError("category must be a PolicyCategory")
     _validate_evidence(evidence)
     message = _render(rule_id, category)
-    check = check_rejection(message, rule_id, category, evidence)
+    check = _check_rejection(message, rule_id, category, evidence, drop_by_design=True)
     if RejectionViolation.EVIDENCE_LEAK in check.violations:
         logger.warning(
             "rejection not emitted rule_id=%s category=%s violations=%s",
