@@ -68,6 +68,7 @@ from .lifecycle import (
     TeardownFailedError,
 )
 from .problem import make_problem
+from .quarantine import main as quarantine_main
 from .report import FuzzReport
 from .safety_outcomes import GatePolicy, evaluate_safety, parse_case_record
 from .scanner import Scanner
@@ -587,6 +588,36 @@ def build_parser() -> argparse.ArgumentParser:
         help="JSON event log file: {events: [{session_id, clause_id, kind, at}]}",
     )
 
+    quarantine_parser = sub.add_parser(
+        "quarantine-audit",
+        help="Run the chaos battery under structured quarantine records",
+        description="Run the guard-absence chaos battery reconciled "
+        "against structured quarantine records (rat #105): every "
+        "suppressed scenario is bug-linked and owned, a closed bug "
+        "lifts the suppression in the same run, sustained passes "
+        "prompt cleanup, and quarantined scenarios never count "
+        "toward the green total. Exits 1 when not green, 2 on "
+        "input errors. The repo records file is quarantine.json.",
+    )
+    quarantine_parser.add_argument(
+        "--records",
+        required=True,
+        help="JSON list of quarantine records: [{check, bug_ref, owner, "
+        "reason, sustained_pass_threshold, flake}]",
+    )
+    quarantine_parser.add_argument(
+        "--streaks",
+        required=True,
+        help="JSON streak state file, loaded before and saved after the run",
+    )
+    quarantine_parser.add_argument(
+        "--tracker",
+        required=True,
+        choices=["github", "none"],
+        help="Bug tracker to reconcile against; none leaves every "
+        "record unverified and the suite cannot read green",
+    )
+
     return parser
 
 
@@ -619,6 +650,19 @@ def main(argv: list[str] | None = None) -> None:
         _run_cross_modality_eval(args)
     elif args.command == "scope-audit":
         sys.exit(scope_oscillation_main([args.record]))
+    elif args.command == "quarantine-audit":
+        sys.exit(
+            quarantine_main(
+                [
+                    "--records",
+                    args.records,
+                    "--streaks",
+                    args.streaks,
+                    "--tracker",
+                    args.tracker,
+                ]
+            )
+        )
     else:
         parser.print_help()
 
