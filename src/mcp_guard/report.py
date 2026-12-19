@@ -33,7 +33,7 @@ from datetime import UTC, datetime
 from typing import Any, TextIO
 
 from .delivery import DeliveryStatus
-from .escalation import scrub_for_output
+from .escalation import redact_command_text, scrub_for_output
 from .fuzzer import FuzzResult, ResultCategory
 from .gateway import PiiTokenizer
 from .payloads import PAYLOAD_SET_VERSION
@@ -338,7 +338,9 @@ class FuzzReport:
             )
             for r in self.results
         ]
-        server_command = str(scrub_for_output(self.server_command, tokenizer))
+        # Rat #135: name-driven secret redaction first (an arbitrary
+        # --api-key value has no PII shape), then the PII tokenizer.
+        server_command = str(scrub_for_output(redact_command_text(self.server_command), tokenizer))
         verdict_reason = str(scrub_for_output(self.verdict_reason, tokenizer))
         request_ids = [r.request_id for r in results if r.request_id is not None]
         return results, server_command, verdict_reason, request_ids
