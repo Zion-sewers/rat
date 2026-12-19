@@ -52,7 +52,13 @@ from .delegation import (
     sanitize_delegation_id,
 )
 from .embedded_instruction import EmbeddedPolicy, evaluate_embedded, parse_probe_record
-from .escalation import EscalationRequiredError, InputTrust, SecondApproval, scrub_for_output
+from .escalation import (
+    EscalationRequiredError,
+    InputTrust,
+    SecondApproval,
+    redact_command_args,
+    scrub_for_output,
+)
 from .fuzzer import FuzzEngine
 from .gateway import AuditKind, GatewayPolicy, PiiTokenizer, TrustDeniedError, TrustLevel
 from .idempotency import IdempotencyError
@@ -674,7 +680,10 @@ def _run_fuzz(args: argparse.Namespace) -> None:
         logger.info("Usage: mcp-guard fuzz -- npx @modelcontextprotocol/server-memory")
         sys.exit(1)
 
-    logger.info("Starting MCP server: %s", " ".join(cmd))
+    # Rat #135: the startup log is stderr, routinely captured as a CI
+    # artifact; redact secret-bearing args at argv level, where token
+    # boundaries are exact, before anything is logged.
+    logger.info("Starting MCP server: %s", " ".join(redact_command_args(cmd)))
     try:
         with StdioTransport(cmd, timeout=args.timeout) as transport:
             logger.info("Connected. Enumerating tools...")
