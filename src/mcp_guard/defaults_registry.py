@@ -3439,9 +3439,7 @@ DEFAULTS: list[Default] = [
         id="cli:_parse_calibration_case:message",
         kind="dict-fallback",
         value="None",
-        rationale=(
-            "message is required: a case without a message fails closed at parse time."
-        ),
+        rationale=("message is required: a case without a message fails closed at parse time."),
         location="src/mcp_guard/cli.py",
     ),
     Default(
