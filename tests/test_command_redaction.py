@@ -13,6 +13,7 @@ import argparse
 import io
 import json
 import logging
+from types import TracebackType
 from typing import Self
 
 import pytest
@@ -172,12 +173,18 @@ def test_cli_startup_log_redacts_secret_args(
     class _EmptyTransport:
         def __init__(self, command: list[str], timeout: float = 10.0) -> None:
             self.command = command
+            self.timeout = timeout
 
         def __enter__(self) -> Self:
             return self
 
-        def __exit__(self, *exc: object) -> None:
-            return None
+        def __exit__(
+            self,
+            exc_type: type[BaseException] | None,
+            exc: BaseException | None,
+            tb: TracebackType | None,
+        ) -> bool:
+            return False
 
         def list_tools(self) -> list[dict[str, str]]:
             return []
@@ -202,7 +209,7 @@ def test_query_string_and_json_blob_secrets_are_redacted() -> None:
         [
             "server",
             f"https://example.com/mcp?api_key={VALUE}&mode=fast",
-            '{"api_key": "' + VALUE + '", "mode": "fast"}',
+            json.dumps({"api_key": VALUE, "mode": "fast"}),
             "-H",
             f"Authorization: {VALUE}",
         ]
@@ -225,12 +232,18 @@ def test_cli_report_never_holds_space_containing_secret(
     class _OneToolTransport:
         def __init__(self, command: list[str], timeout: float = 10.0) -> None:
             self.command = command
+            self.timeout = timeout
 
         def __enter__(self) -> Self:
             return self
 
-        def __exit__(self, *exc: object) -> None:
-            return None
+        def __exit__(
+            self,
+            exc_type: type[BaseException] | None,
+            exc: BaseException | None,
+            tb: TracebackType | None,
+        ) -> bool:
+            return False
 
         def list_tools(self) -> list[dict[str, str]]:
             return [{"name": "lookup"}]
@@ -240,6 +253,7 @@ def test_cli_report_never_holds_space_containing_secret(
 
         def __init__(self, transport: object, delay_ms: int = 0) -> None:
             self.transport = transport
+            self.delay_ms = delay_ms
 
         def fuzz_tool(self, tool: dict[str, str]) -> list[object]:
             return []
