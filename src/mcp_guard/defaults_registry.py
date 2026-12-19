@@ -4262,50 +4262,6 @@ DEFAULTS: list[Default] = [
         location="src/mcp_guard/reconciliation.py",
     ),
     Default(
-        id="reconciliation:_check_document_id:document_id",
-        kind="dict-fallback",
-        value="None",
-        rationale=(
-            "An absent document_id is already named by the missing-"
-            "field check; the format check skips instead of inventing "
-            "a second failure for the same absence."
-        ),
-        location="src/mcp_guard/reconciliation.py",
-    ),
-    Default(
-        id="reconciliation:_check_source:source",
-        kind="dict-fallback",
-        value="None",
-        rationale=(
-            "An absent source is already named by the missing-field "
-            "check and groups under the unknown source in the report; "
-            "it is never defaulted to a real vendor name."
-        ),
-        location="src/mcp_guard/reconciliation.py",
-    ),
-    Default(
-        id="reconciliation:_check_currency:currency",
-        kind="dict-fallback",
-        value="None",
-        rationale=(
-            "An absent currency is already named by the missing-field "
-            "check; coherence comparisons skip rather than assume a "
-            "currency the document never declared."
-        ),
-        location="src/mcp_guard/reconciliation.py",
-    ),
-    Default(
-        id="reconciliation:_check_date:~name",
-        kind="dict-fallback",
-        value="None",
-        rationale=(
-            "An absent date is already named by the missing-field "
-            "check; the format and coherence checks skip instead of "
-            "substituting a default date."
-        ),
-        location="src/mcp_guard/reconciliation.py",
-    ),
-    Default(
         id="reconciliation:_check_date:except:ValueError",
         kind="except-path",
         value="ValueError",

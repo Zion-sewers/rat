@@ -334,3 +334,76 @@ def test_cli_input_errors_exit_two(tmp_path: Path, capsys: pytest.CaptureFixture
         main(["reconcile", "--documents", str(EXAMPLE), "--tolerance", "not-a-number"])
     assert bad_tolerance.value.code == 2
     capsys.readouterr()
+
+
+def test_explicit_null_required_fields_quarantine() -> None:
+    # The canonical extraction failure: null for an unread field.
+    for field in ("document_id", "source", "currency", "order_date", "delivery_date"):
+        doc = _doc()
+        doc[field] = None
+        verdict = reconcile_document(doc, POLICY)
+        assert not verdict.released, field
+    doc = _doc()
+    for field in ("document_id", "source", "currency", "order_date", "delivery_date"):
+        doc[field] = None
+    assert not reconcile_document(doc, POLICY).released
+
+
+def test_explicit_null_optional_line_fields_quarantine() -> None:
+    doc = _doc()
+    items = copy.deepcopy(doc["line_items"])
+    assert isinstance(items, list)
+    items[0]["description"] = None
+    items[1]["currency"] = None
+    doc["line_items"] = items
+    assert not reconcile_document(doc, POLICY).released
+
+
+def test_amount_magnitude_cap_quarantines() -> None:
+    doc = _doc()
+    doc["total"] = "99999999999999999999999999.99"
+    assert CheckCode.FORMAT_MONEY in _checks(reconcile_document(doc, POLICY))
+    doc = _doc()
+    doc["total"] = Decimal("1E+999999")
+    assert CheckCode.FORMAT_MONEY in _checks(reconcile_document(doc, POLICY))
+    doc = _doc()
+    items = copy.deepcopy(doc["line_items"])
+    assert isinstance(items, list)
+    items[0]["quantity"] = "999999999999999999"
+    doc["line_items"] = items
+    assert CheckCode.FORMAT_QUANTITY in _checks(reconcile_document(doc, POLICY))
+
+
+def test_large_amounts_within_cap_compare_exactly() -> None:
+    # 29 significant digits: the default Decimal context would round
+    # this before comparison; the gate must not.
+    doc = _doc()
+    doc["line_items"] = [
+        {"quantity": 1, "unit_price": "123456789012345.67", "line_total": "123456789012345.67"}
+    ]
+    doc["subtotal"] = "123456789012345.67"
+    doc["tax"] = "0.00"
+    doc["discount"] = "0.00"
+    doc["total"] = "123456789012345.69"  # two cents over, beyond tolerance
+    assert CheckCode.ARITHMETIC_TOTAL in _checks(reconcile_document(doc, POLICY))
+
+
+def test_duplicate_document_id_in_batch_quarantines_repeat() -> None:
+    report = reconcile_batch([_doc(), _doc()], POLICY)
+    assert report.released == 1
+    assert report.quarantined == 1
+    assert CheckCode.DUPLICATE_DOCUMENT_ID in _checks(report.verdicts[1])
+    assert not report.passed
+
+
+def test_cli_huge_exponent_quarantines_not_crashes(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    doc = _doc()
+    line = json.dumps(doc).replace('"27.54"', "1e999999")
+    batch = tmp_path / "docs.jsonl"
+    batch.write_text(line + "\n", encoding="utf-8")
+    with pytest.raises(SystemExit) as quarantined:
+        main(["reconcile", "--documents", str(batch)])
+    assert quarantined.value.code == 1
+    assert json.loads(capsys.readouterr().out)["quarantined"] == 1

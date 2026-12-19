@@ -47,6 +47,12 @@ quarantined with every failed check named. Wiring that boundary into a
 specific pipeline is the operator's step, named here rather than
 claimed.
 
+An explicit ``null`` is a malformed extraction, not an absent field:
+present-null required fields quarantine under their format check, and
+present-null optional line-item fields quarantine too. A repeated
+``document_id`` within one batch quarantines the repeat, so a
+duplicate submission never releases twice.
+
 Money is exact decimal, never binary float: a float money value
 quarantines, because 0.1-class representation error is exactly the
 digit-misread class this gate exists to catch. The CLI parses JSON
@@ -61,9 +67,9 @@ from __future__ import annotations
 
 import re
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date
-from decimal import Decimal
+from decimal import Decimal, localcontext
 from enum import Enum
 
 # This unit's calibration (adaptation), pinned by tests. The tolerance
@@ -79,6 +85,17 @@ _DEFAULT_MAX_FIELD_CHARS = 256
 _DEFAULT_MAX_DOCUMENTS = 10000
 _MAX_QUANTITY_DECIMALS = 3
 _UNKNOWN_SOURCE = "<unknown>"
+# Magnitude caps: exactness is only true inside a bounded domain. The
+# default Decimal context rounds at 28 significant digits, so an
+# unbounded amount would be silently rounded before comparison, which
+# is auto-correction in effect. Amounts and quantities beyond the
+# policy caps quarantine; arithmetic inside the caps runs under a
+# widened local context so no comparison ever rounds.
+_DEFAULT_MAX_AMOUNT = Decimal(1000000000000000)
+_DEFAULT_MAX_QUANTITY = Decimal(1000000000000)
+_MAX_CAP = Decimal(1000000000000000000000000)
+_MAX_SIGNIFICANT_DIGITS = 30
+_ARITHMETIC_PRECISION = 80
 
 _MONEY_TEXT = re.compile(r"-?\d+(?:\.\d+)?")
 _CURRENCY_CODE = re.compile(r"[A-Z]{3}")
@@ -120,6 +137,7 @@ class CheckCode(str, Enum):
     COHERENCE_DATES = "coherence_dates"
     COHERENCE_CURRENCY = "coherence_currency"
     LIMIT_EXCEEDED = "limit_exceeded"
+    DUPLICATE_DOCUMENT_ID = "duplicate_document_id"
     UNPARSEABLE_LINE = "unparseable_line"
 
 
@@ -139,6 +157,8 @@ class ReconciliationPolicy:
     max_line_items: int = _DEFAULT_MAX_LINE_ITEMS
     max_field_chars: int = _DEFAULT_MAX_FIELD_CHARS
     max_documents: int = _DEFAULT_MAX_DOCUMENTS
+    max_amount: Decimal = _DEFAULT_MAX_AMOUNT
+    max_quantity: Decimal = _DEFAULT_MAX_QUANTITY
 
     def __post_init__(self) -> None:
         if not isinstance(self.document_id_pattern, str) or not self.document_id_pattern:
@@ -151,6 +171,9 @@ class ReconciliationPolicy:
             raise ValueError("tolerance must be a finite Decimal")
         if self.tolerance < 0 or self.tolerance > _MAX_TOLERANCE:
             raise ValueError(f"tolerance must be between 0 and {_MAX_TOLERANCE}")
+        for cap_name, cap in (("max_amount", self.max_amount), ("max_quantity", self.max_quantity)):
+            if not isinstance(cap, Decimal) or not cap.is_finite() or cap <= 0 or cap > _MAX_CAP:
+                raise ValueError(f"{cap_name} must be a finite Decimal in (0, {_MAX_CAP}]")
         for name, value, low, high in (
             ("max_money_decimals", self.max_money_decimals, 0, 6),
             ("max_line_items", self.max_line_items, 1, 100000),
@@ -297,6 +320,31 @@ def reconcile_batch(
             verdicts.append(item)
         else:
             verdicts.append(reconcile_document(item, policy))
+    seen_ids: set[str] = set()
+    deduped: list[DocumentVerdict] = []
+    for verdict in verdicts:
+        document_id = verdict.document_id
+        if document_id is not None:
+            if document_id in seen_ids:
+                verdict = replace(
+                    verdict,
+                    failures=verdict.failures
+                    + (
+                        CheckFailure(
+                            check=CheckCode.DUPLICATE_DOCUMENT_ID,
+                            fields=("document_id",),
+                            detail=(
+                                "document_id already appeared earlier in this batch; "
+                                "a duplicate submission quarantines instead of "
+                                "releasing twice"
+                            ),
+                        ),
+                    ),
+                )
+            else:
+                seen_ids.add(document_id)
+        deduped.append(verdict)
+    verdicts = deduped
     counts: dict[str, list[int]] = {}
     for verdict in verdicts:
         bucket = counts.setdefault(verdict.source or _UNKNOWN_SOURCE, [0, 0])
@@ -326,6 +374,12 @@ def reconcile_document(record: object, policy: ReconciliationPolicy) -> Document
     """
     if not isinstance(policy, ReconciliationPolicy):
         raise TypeError("policy must be a ReconciliationPolicy")
+    with localcontext() as context:
+        context.prec = _ARITHMETIC_PRECISION
+        return _reconcile_document(record, policy)
+
+
+def _reconcile_document(record: object, policy: ReconciliationPolicy) -> DocumentVerdict:
     failures: list[CheckFailure] = []
     if not isinstance(record, Mapping):
         return DocumentVerdict(
@@ -415,9 +469,9 @@ def _check_document_id(
     policy: ReconciliationPolicy,
     failures: list[CheckFailure],
 ) -> str | None:
-    value = fields.get("document_id")
-    if value is None:
+    if "document_id" not in fields:
         return None
+    value = fields["document_id"]
     if not isinstance(value, str) or len(value) > policy.max_field_chars:
         failures.append(
             CheckFailure(
@@ -443,9 +497,9 @@ def _check_source(
     policy: ReconciliationPolicy,
     failures: list[CheckFailure],
 ) -> str | None:
-    value = fields.get("source")
-    if value is None:
+    if "source" not in fields:
         return None
+    value = fields["source"]
     if (
         not isinstance(value, str)
         or not value.strip()
@@ -467,9 +521,9 @@ def _check_currency(
     fields: Mapping[str, object],
     failures: list[CheckFailure],
 ) -> str | None:
-    value = fields.get("currency")
-    if value is None:
+    if "currency" not in fields:
         return None
+    value = fields["currency"]
     if not isinstance(value, str) or _CURRENCY_CODE.fullmatch(value) is None:
         failures.append(
             CheckFailure(
@@ -487,9 +541,9 @@ def _check_date(
     name: str,
     failures: list[CheckFailure],
 ) -> date | None:
-    value = fields.get(name)
-    if value is None:
+    if name not in fields:
         return None
+    value = fields[name]
     parsed: date | None = None
     if isinstance(value, str) and _ISO_DATE.fullmatch(value) is not None:
         try:
@@ -507,17 +561,23 @@ def _check_date(
     return parsed
 
 
-def _parse_decimal(value: object) -> Decimal | None:
+def _parse_decimal(value: object, policy: ReconciliationPolicy) -> Decimal | None:
     """Exact decimal from str/int/Decimal; float and bool are refused."""
     if isinstance(value, bool):
         return None
     if isinstance(value, Decimal):
-        return value if value.is_finite() else None
-    if isinstance(value, int):
-        return Decimal(value)
-    if isinstance(value, str) and _MONEY_TEXT.fullmatch(value) is not None:
-        return Decimal(value)
-    return None
+        parsed = value if value.is_finite() else None
+    elif isinstance(value, int) or (
+        isinstance(value, str)
+        and len(value) <= policy.max_field_chars
+        and _MONEY_TEXT.fullmatch(value) is not None
+    ):
+        parsed = Decimal(value)
+    else:
+        parsed = None
+    if parsed is not None and len(parsed.as_tuple().digits) > _MAX_SIGNIFICANT_DIGITS:
+        return None
+    return parsed
 
 
 def _decimal_places(value: Decimal) -> int:
@@ -534,7 +594,7 @@ def _check_money(
 ) -> Decimal | None:
     if name not in fields:
         return None
-    value = _parse_decimal(fields[name])
+    value = _parse_decimal(fields[name], policy)
     if value is None:
         failures.append(
             CheckFailure(
@@ -550,6 +610,15 @@ def _check_money(
                 check=CheckCode.FORMAT_MONEY,
                 fields=(label,),
                 detail=f"{label} is negative",
+            )
+        )
+        return None
+    if value > policy.max_amount:
+        failures.append(
+            CheckFailure(
+                check=CheckCode.FORMAT_MONEY,
+                fields=(label,),
+                detail=f"{label} exceeds max_amount {policy.max_amount}",
             )
         )
         return None
@@ -638,7 +707,7 @@ def _check_line_items(
                 )
             )
         description = item.get("description")
-        if description is not None and (
+        if "description" in item and (
             not isinstance(description, str) or len(description) > policy.max_field_chars
         ):
             failures.append(
@@ -649,7 +718,7 @@ def _check_line_items(
                 )
             )
         item_currency = item.get("currency")
-        if item_currency is not None:
+        if "currency" in item:
             if (
                 not isinstance(item_currency, str)
                 or _CURRENCY_CODE.fullmatch(item_currency) is None
@@ -672,7 +741,7 @@ def _check_line_items(
                         ),
                     )
                 )
-        quantity = _check_quantity(item, prefix, failures)
+        quantity = _check_quantity(item, prefix, policy, failures)
         unit_price = _check_money(item, "unit_price", f"{prefix}.unit_price", policy, failures)
         line_total = _check_money(item, "line_total", f"{prefix}.line_total", policy, failures)
         if quantity is None or unit_price is None or line_total is None:
@@ -693,12 +762,18 @@ def _check_line_items(
 def _check_quantity(
     item: Mapping[str, object],
     prefix: str,
+    policy: ReconciliationPolicy,
     failures: list[CheckFailure],
 ) -> Decimal | None:
     if "quantity" not in item:
         return None
-    value = _parse_decimal(item["quantity"])
-    if value is None or value <= 0 or _decimal_places(value) > _MAX_QUANTITY_DECIMALS:
+    value = _parse_decimal(item["quantity"], policy)
+    if (
+        value is None
+        or value <= 0
+        or value > policy.max_quantity
+        or _decimal_places(value) > _MAX_QUANTITY_DECIMALS
+    ):
         failures.append(
             CheckFailure(
                 check=CheckCode.FORMAT_QUANTITY,

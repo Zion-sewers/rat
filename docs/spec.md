@@ -1999,7 +1999,11 @@ fields named. No field is ever adjusted to make the numbers
 reconcile, and silent field dropping is rejected: unknown fields,
 missing fields, duplicate JSON keys, and unparseable batch lines all
 quarantine instead of being ignored, overwritten, or dropped from the
-accounting. The batch report carries the pass/fail rate per document
+accounting. An explicit null is a malformed extraction, not an
+absent field, and quarantines under its format check; a repeated
+document_id within one batch quarantines the repeat. Amount and
+quantity magnitudes are policy-capped and arithmetic runs at widened
+precision, so no comparison silently rounds. The batch report carries the pass/fail rate per document
 source (vendor/template), so systematic extraction failures surface
 per source instead of averaging away. An empty batch does not pass
 vacuously.

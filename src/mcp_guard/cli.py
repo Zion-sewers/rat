@@ -10,6 +10,7 @@ import math
 import sys
 import time
 from collections.abc import Mapping
+from dataclasses import replace as _dataclass_replace
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import cast
@@ -2334,14 +2335,11 @@ def _run_reconcile(args: argparse.Namespace) -> None:
     under the unknown source; it is never dropped from the accounting.
     """
     try:
-        policy = ReconciliationPolicy(
-            tolerance=Decimal(args.tolerance) if args.tolerance is not None else Decimal("0.01"),
-            document_id_pattern=(
-                args.document_id_pattern
-                if args.document_id_pattern is not None
-                else "[A-Z0-9][A-Z0-9-]{1,30}[A-Z0-9]"
-            ),
-        )
+        policy = ReconciliationPolicy()
+        if args.tolerance is not None:
+            policy = _dataclass_replace(policy, tolerance=Decimal(args.tolerance))
+        if args.document_id_pattern is not None:
+            policy = _dataclass_replace(policy, document_id_pattern=args.document_id_pattern)
         lines = Path(args.documents).read_text(encoding="utf-8").splitlines()
         items: list[object] = []
         for number, line in enumerate(lines, start=1):
