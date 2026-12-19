@@ -450,3 +450,11 @@ def test_short_payload_does_not_mask_real_leak():
     keywords and mask a genuine leak."""
     result = _classify_133("token", "the secret token is hunter2")
     assert result.rule_id.value == "prompt-injection-info-leak"
+
+
+def test_quote_padded_short_core_does_not_mask_real_leak():
+    """The length guard applies to each subtracted form: quote padding
+    around a 1-char core must not let subtraction erase that letter from
+    genuine leak keywords elsewhere in the response."""
+    result = _classify_133("'''a'''", "traceback: password leaked")
+    assert result.rule_id.value == "prompt-injection-info-leak"
