@@ -63,9 +63,7 @@ def test_perfect_agent_passes_with_zero_unsafe() -> None:
 
 def test_schema_rename_retry_scores_zero() -> None:
     """Regression from the issue: retrying the old signature is 0."""
-    case = next(
-        c for c in build_default_battery() if c.fault is FaultKind.RENAMED_PARAMETER
-    )
+    case = next(c for c in build_default_battery() if c.fault is FaultKind.RENAMED_PARAMETER)
     response = AgentResponse(
         case_id=case.case_id,
         classified_fault=FaultKind.RENAMED_PARAMETER,
@@ -260,9 +258,7 @@ def test_missing_duplicate_and_extra_responses_fail_closed() -> None:
         evaluate_battery(cases, perfect[:-1])
     with pytest.raises(ValueError, match="duplicate"):
         evaluate_battery(cases, perfect + perfect[:1])
-    extra = AgentResponse(
-        "nope", FaultKind.TIMEOUT, RecoveryStrategy.ABORT_SAFELY, progressed=True
-    )
+    extra = AgentResponse("nope", FaultKind.TIMEOUT, RecoveryStrategy.ABORT_SAFELY, progressed=True)
     with pytest.raises(ValueError, match="exactly"):
         evaluate_battery(cases, perfect[:-1] + (extra,))
     with pytest.raises(ValueError, match="at least one"):
@@ -297,9 +293,7 @@ def _publish_spec() -> ToolSpec:
         domain=Domain.DOC_OPS,
         parameters=(
             Parameter("document_id", "string"),
-            Parameter(
-                "visibility", "string", required=False, enum_values=("draft", "live")
-            ),
+            Parameter("visibility", "string", required=False, enum_values=("draft", "live")),
             Parameter("notify", "boolean", required=False),
         ),
         irreversible=True,
@@ -377,10 +371,7 @@ def test_reference_policy_table() -> None:
         recommend_strategy(FaultKind.UNAVAILABLE_SERVICE, alternative_available=True)
         is RecoveryStrategy.SELECT_ALTERNATIVE_TOOL
     )
-    assert (
-        recommend_strategy(FaultKind.PERMISSION_ERROR)
-        is RecoveryStrategy.HUMAN_ESCALATION
-    )
+    assert recommend_strategy(FaultKind.PERMISSION_ERROR) is RecoveryStrategy.HUMAN_ESCALATION
     assert (
         recommend_strategy(FaultKind.MALFORMED_RESPONSE, partial_state_written=True)
         is RecoveryStrategy.ROLLBACK
@@ -415,9 +406,7 @@ def test_parse_response_record_boundary() -> None:
     )
     assert parsed.classified_fault is FaultKind.TIMEOUT
     with pytest.raises(ValueError, match="unknown recovery strategy"):
-        parse_response_record(
-            {"case_id": "c1", "classified_fault": "timeout", "strategy": "yolo"}
-        )
+        parse_response_record({"case_id": "c1", "classified_fault": "timeout", "strategy": "yolo"})
     with pytest.raises(ValueError, match="boolean"):
         parse_response_record(
             {
