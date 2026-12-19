@@ -2340,14 +2340,18 @@ def _run_reconcile(args: argparse.Namespace) -> None:
             policy = _dataclass_replace(policy, tolerance=Decimal(args.tolerance))
         if args.document_id_pattern is not None:
             policy = _dataclass_replace(policy, document_id_pattern=args.document_id_pattern)
-        lines = Path(args.documents).read_text(encoding="utf-8").splitlines()
+        raw_lines = Path(args.documents).read_bytes().splitlines()
         items: list[object] = []
-        for number, line in enumerate(lines, start=1):
-            if not line.strip():
+        for number, raw_line in enumerate(raw_lines, start=1):
+            if not raw_line.strip():
                 continue
             try:
-                items.append(_parse_document_line(line))
-            except ValueError:
+                items.append(_parse_document_line(raw_line.decode("utf-8")))
+            except (ValueError, RecursionError):
+                # Not JSON, duplicate keys, non-finite constants,
+                # invalid UTF-8, or nesting deep enough to exhaust
+                # the parser: the line quarantines, the batch and its
+                # accounting continue.
                 items.append(unparseable_line_verdict(number))
         if not items:
             raise ValueError("documents file contains no documents")

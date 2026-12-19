@@ -4295,12 +4295,13 @@ DEFAULTS: list[Default] = [
         location="src/mcp_guard/reconciliation.py",
     ),
     Default(
-        id="cli:_run_reconcile:except:ValueError",
+        id="cli:_run_reconcile:except:(ValueError, RecursionError)",
         kind="except-path",
-        value="ValueError",
+        value="(ValueError, RecursionError)",
         rationale=(
             "A batch line that is not one JSON document, carries "
-            "duplicate keys, or contains a non-finite constant "
+            "duplicate keys, contains a non-finite constant, is not "
+            "valid UTF-8, or nests deep enough to exhaust the parser "
             "quarantines under the unknown source; the line is "
             "accounted for, never dropped and never echoed."
         ),

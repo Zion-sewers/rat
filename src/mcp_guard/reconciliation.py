@@ -504,7 +504,7 @@ def _check_source(
         not isinstance(value, str)
         or not value.strip()
         or len(value) > policy.max_field_chars
-        or any(ord(char) < 0x20 for char in value)
+        or any(ord(char) < 0x20 or 0xD800 <= ord(char) <= 0xDFFF for char in value)
     ):
         failures.append(
             CheckFailure(
@@ -708,7 +708,9 @@ def _check_line_items(
             )
         description = item.get("description")
         if "description" in item and (
-            not isinstance(description, str) or len(description) > policy.max_field_chars
+            not isinstance(description, str)
+            or len(description) > policy.max_field_chars
+            or any(0xD800 <= ord(char) <= 0xDFFF for char in description)
         ):
             failures.append(
                 CheckFailure(

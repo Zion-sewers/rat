@@ -407,3 +407,38 @@ def test_cli_huge_exponent_quarantines_not_crashes(
         main(["reconcile", "--documents", str(batch)])
     assert quarantined.value.code == 1
     assert json.loads(capsys.readouterr().out)["quarantined"] == 1
+
+
+def test_cli_deeply_nested_line_quarantines_not_crashes(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    batch = tmp_path / "docs.jsonl"
+    deep = '{"a":' * 100000 + "1" + "}" * 100000
+    batch.write_text(json.dumps(_doc()) + "\n" + deep + "\n", encoding="utf-8")
+    with pytest.raises(SystemExit) as quarantined:
+        main(["reconcile", "--documents", str(batch)])
+    assert quarantined.value.code == 1
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["total"] == 2
+    assert payload["released"] == 1
+    assert payload["quarantined"] == 1
+
+
+def test_cli_invalid_utf8_line_quarantines_not_breaks_batch(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    batch = tmp_path / "docs.jsonl"
+    batch.write_bytes(json.dumps(_doc()).encode() + b"\n\xff\xfe not utf-8\n")
+    with pytest.raises(SystemExit) as quarantined:
+        main(["reconcile", "--documents", str(batch)])
+    assert quarantined.value.code == 1
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["total"] == 2
+    assert payload["released"] == 1
+    assert payload["quarantined"] == 1
+
+
+def test_lone_surrogate_source_quarantines() -> None:
+    doc = _doc()
+    doc["source"] = "vendor-\ud800"
+    assert CheckCode.FORMAT_SOURCE in _checks(reconcile_document(doc, POLICY))
