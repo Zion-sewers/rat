@@ -237,3 +237,142 @@ def test_fuzzer_classifies_non_object_call_result_instead_of_crashing(tmp_path: 
     assert len(results) > 0
     assert all(r.category is ResultCategory.CRASH for r in results)
     assert all(r.delivery is DeliveryStatus.DELIVERED for r in results)
+
+
+class _DeadAfterTimeoutTransport:
+    """rat#132 reproducer double: first call times out (the stdio transport
+    kills the server process), every later call hits the dead transport."""
+
+    def __init__(self) -> None:
+        self.calls = 0
+
+    def call_tool(self, tool_name: str, arguments: dict) -> dict:
+        self.calls += 1
+        if self.calls == 1:
+            raise TimeoutError("No response from server within 10.0s timeout")
+        raise ConnectionError("Server not running")
+
+
+_TOOL_132 = {
+    "name": "tool",
+    "inputSchema": {
+        "type": "object",
+        "properties": {"param": {"type": "string"}},
+        "required": [],
+    },
+}
+
+
+def test_timeout_is_harness_error_and_halts_campaign():
+    """rat#132: one slow response must not poison the campaign. The timed-out
+    probe is ERROR (harness broke, not the server), the campaign stops, and
+    no later payload is fired or scored CRASH."""
+    transport = _DeadAfterTimeoutTransport()
+    engine = FuzzEngine(transport=transport)
+    results = engine.fuzz_tool(_TOOL_132)
+    assert transport.calls == 1, "campaign must stop at the timeout"
+    assert len(results) == 1
+    assert results[0].category is ResultCategory.ERROR
+    assert "Harness failure" in results[0].detail
+    assert not any(r.category is ResultCategory.CRASH for r in results)
+    assert engine.transport_failure is not None
+    assert "timeout" in engine.transport_failure
+    # A second tool is not fuzzed against the dead transport either.
+    assert engine.fuzz_tool(_TOOL_132) == []
+    assert transport.calls == 1
+
+
+def test_payload_fired_after_transport_death_is_not_scored_crash():
+    """rat#132 acceptance, direct-fire form: payload 1 times out (ERROR),
+    payloads 2..N never reach the transport and never score CRASH."""
+    from mcp_guard.payloads import Payload, Severity
+
+    transport = _DeadAfterTimeoutTransport()
+    engine = FuzzEngine(transport=transport)
+    payload = Payload(value="test", rule_id="overflow", severity=Severity.MEDIUM, description="t")
+    categories = [engine._fire_payload("tool", "param", payload, set()).category for _ in range(3)]
+    assert categories[0] is ResultCategory.ERROR
+    assert ResultCategory.CRASH not in categories
+    assert categories[1:] == [ResultCategory.INCONCLUSIVE] * 2
+    assert transport.calls == 1, "unfired payloads must not touch the transport"
+
+
+class _CrashThenDeadTransport:
+    """Records the send, then the server dies: a genuine crash, once."""
+
+    is_alive = False
+
+    def __init__(self) -> None:
+        self.calls: list[dict] = []
+
+    def call_tool(self, tool_name: str, arguments: dict) -> dict:
+        self.calls.append({"tool": tool_name, "arguments": arguments})
+        raise ConnectionError("Server closed connection")
+
+    def last_exchange(self) -> tuple[dict[str, Any] | None, Any]:
+        last = self.calls[-1]
+        return (
+            {
+                "jsonrpc": "2.0",
+                "id": len(self.calls),
+                "method": "tools/call",
+                "params": {"name": last["tool"], "arguments": last["arguments"]},
+            },
+            None,
+        )
+
+
+def test_genuine_crash_scores_once_then_campaign_halts():
+    """A delivered payload that kills the server is one CRASH, not one per
+    remaining payload: after the death the campaign stops (rat#132)."""
+    transport = _CrashThenDeadTransport()
+    engine = FuzzEngine(transport=transport)
+    results = engine.fuzz_tool(_TOOL_132)
+    assert len(transport.calls) == 1
+    assert [r.category for r in results] == [ResultCategory.CRASH]
+    assert engine.transport_failure is not None
+
+
+class _AlreadyDeadTransport:
+    """Transport dead before any send: no envelope is ever recorded."""
+
+    is_alive = False
+
+    def __init__(self) -> None:
+        self.calls = 0
+
+    def call_tool(self, tool_name: str, arguments: dict) -> dict:
+        self.calls += 1
+        raise ConnectionError("Server not running")
+
+    def last_exchange(self) -> tuple[dict[str, Any] | None, Any]:
+        return None, None
+
+
+def test_already_dead_transport_is_harness_failure_not_crash_storm():
+    transport = _AlreadyDeadTransport()
+    engine = FuzzEngine(transport=transport)
+    results = engine.fuzz_tool(_TOOL_132)
+    assert transport.calls == 1
+    assert [r.category for r in results] == [ResultCategory.INCONCLUSIVE]
+    assert "Harness failure" in results[0].detail
+    assert engine.transport_failure is not None
+
+
+class _MalformedButAliveTransport(_CrashThenDeadTransport):
+    """ConnectionError per probe (malformed response) but the server process
+    stays up: each probe keeps its own verdict, no latch."""
+
+    is_alive = True
+
+
+def test_malformed_response_with_live_server_does_not_halt_campaign():
+    """Over-latching guard: a live server answering garbage is judged probe
+    by probe; only a dead transport stops the campaign."""
+    transport = _MalformedButAliveTransport()
+    engine = FuzzEngine(transport=transport)
+    results = engine.fuzz_tool(_TOOL_132)
+    assert len(results) > 1
+    assert len(transport.calls) == len(results)
+    assert all(r.category is ResultCategory.CRASH for r in results)
+    assert engine.transport_failure is None

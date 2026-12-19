@@ -109,6 +109,28 @@ class FuzzEngine:
     def __init__(self, transport: Transport, delay_ms: int = 0):
         self._transport = transport
         self._delay_ms = delay_ms
+        # Transport-death latch (rat#132): once the transport is known dead
+        # (timeout, or a connection loss with the server gone), the campaign
+        # stops. Firing the remaining payloads at a dead transport can only
+        # manufacture verdicts about probes that never ran: one slow response
+        # must not poison the whole campaign. The reason string is the
+        # harness-failure evidence the CLI reports; None while healthy.
+        self._transport_failure: str | None = None
+
+    @property
+    def transport_failure(self) -> str | None:
+        """Why the campaign halted early, or None if the transport held."""
+        return self._transport_failure
+
+    def _transport_alive(self) -> bool | None:
+        """Transport liveness when the transport exposes it, else None.
+
+        Read leniently like the flight recorder: a transport without an
+        ``is_alive`` attribute (older doubles) reports unknown, and unknown
+        after a connection loss is treated as dead, never as healthy.
+        """
+        alive = getattr(self._transport, "is_alive", None)
+        return alive if isinstance(alive, bool) else None
 
     def fuzz_tool(self, tool: dict[str, Any]) -> list[FuzzResult]:
         tool_name = tool.get("name", "unknown")
@@ -123,6 +145,8 @@ class FuzzEngine:
         for param_name, param_schema in properties.items():
             payloads = generate_all_for_param(param_name, param_schema)
             for payload in payloads:
+                if self._transport_failure is not None:
+                    return results
                 result = self._fire_payload(tool_name, param_name, payload, required)
                 results.append(result)
 
@@ -144,6 +168,8 @@ class FuzzEngine:
         )
         results: list[FuzzResult] = []
         for payload in all_payloads:
+            if self._transport_failure is not None:
+                break
             result = self._fire_payload(tool_name, payload.rule_id, payload, set())
             results.append(result)
         return results
@@ -215,11 +241,54 @@ class FuzzEngine:
     def _fire_payload(
         self, tool_name: str, param_name: str, payload: Payload, required: set[str]
     ) -> FuzzResult:
+        if self._transport_failure is not None:
+            # Never fire at a dead transport (rat#132): the probe did not
+            # run, so it has no verdict about the server. INCONCLUSIVE, not
+            # CRASH (the server did not break) and not SAFE (nothing ran).
+            return FuzzResult(
+                tool_name=tool_name,
+                probe_name=param_name,
+                payload_value=payload.value,
+                category=ResultCategory.INCONCLUSIVE,
+                rule_id=payload.rule_id,
+                severity=payload.severity,
+                detail=(
+                    "Payload not fired: campaign halted after transport "
+                    f"failure ({self._transport_failure})"
+                ),
+            )
         args: dict[str, Any] = {param_name: payload.value}
         if self._delay_ms > 0:
             time.sleep(self._delay_ms / 1000.0)
         try:
             response = self._transport.call_tool(tool_name, args)
+        except TimeoutError as exc:
+            # A timeout is a harness failure, not a server crash (rat#132):
+            # the stdio transport kills the server process to unblock its
+            # reader, so the transport is dead from here on and every later
+            # probe would hit a corpse. Score this probe ERROR (our side
+            # broke the run), latch the failure, and stop the campaign
+            # instead of scoring the remaining payloads against a dead
+            # transport. ERROR withholds the CLEAN verdict in the report,
+            # so the run ends INCONCLUSIVE, never VULNERABLE, on slowness.
+            self._transport_failure = f"transport timeout: {exc}"
+            envelope, _, _ = self._flight_recorder()
+            send = verify_send(envelope, tool_name, args)
+            return FuzzResult(
+                tool_name=tool_name,
+                probe_name=param_name,
+                payload_value=payload.value,
+                category=ResultCategory.ERROR,
+                rule_id=payload.rule_id,
+                severity=payload.severity,
+                detail=(
+                    "Harness failure: transport timed out, campaign halted, "
+                    f"remaining payloads not fired. {exc}"
+                ),
+                delivery=send.status,
+                delivery_detail=send.detail,
+                request_id=send.request_id,
+            )
         except ConnectionError:
             # The server died. Confirm the fault actually went out first:
             # a payload written before the death is a genuine CRASH; a
@@ -229,6 +298,15 @@ class FuzzEngine:
             envelope, _, _ = self._flight_recorder()
             send = verify_send(envelope, tool_name, args)
             if send.status is DeliveryStatus.DELIVERED:
+                # Genuine crash for this payload. If the server is gone
+                # (or liveness is unknown), latch and stop: later payloads
+                # would only re-score the same death (rat#132). A server
+                # still alive after a malformed response keeps the
+                # campaign running, each probe judged on its own evidence.
+                detail = "Server crashed or connection lost after payload"
+                if self._transport_alive() is not True:
+                    self._transport_failure = "connection lost, server not running"
+                    detail += "; campaign halted, remaining payloads not fired"
                 return FuzzResult(
                     tool_name=tool_name,
                     probe_name=param_name,
@@ -236,14 +314,24 @@ class FuzzEngine:
                     category=ResultCategory.CRASH,
                     rule_id=payload.rule_id,
                     severity=payload.severity,
-                    detail="Server crashed or connection lost after payload",
+                    detail=detail,
                     delivery=DeliveryStatus.DELIVERED,
                     delivery_detail=send.detail,
                     # No response arrived, so response_id is None
                     # by construction — the crash path never sets it.
                     request_id=send.request_id,
                 )
-            return self._inconclusive(tool_name, param_name, payload, send)
+            # The send never happened: the transport was already dead
+            # before this payload. That is a harness failure, not a crash,
+            # and it will not heal mid-campaign, so latch and stop instead
+            # of stamping every remaining payload inconclusive (rat#132).
+            self._transport_failure = "transport dead before payload was sent"
+            result = self._inconclusive(tool_name, param_name, payload, send)
+            result.detail = (
+                "Harness failure: transport already dead before payload was "
+                f"sent, campaign halted, remaining payloads not fired. {send.detail}"
+            )
+            return result
         except Exception as exc:  # noqa: BLE001
             # The transport failed (JSON-RPC error response, timeout, ...).
             # Route through the same delivery check as the success path:
