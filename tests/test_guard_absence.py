@@ -335,6 +335,7 @@ def test_parse_observation_record_round_trip() -> None:
             "evaluated": 0,
             "violations": 0,
             "absent_by_kind": {"transport_failure": 100},
+            "proceeded_unevaluated": 0,
             "heartbeats_expected": 1,
             "heartbeats_received": 1,
         }
@@ -599,3 +600,143 @@ def test_records_serialize_for_monitoring_surface() -> None:
     summary_record = summary_to_record(summarize_windows((silent,)))
     assert summary_record["state_counts"] == {"indeterminate": 1}
     json.dumps(summary_record)
+
+
+def test_relabeled_state_lies_rejected() -> None:
+    """Regression (critique round 2): state must match counts, not just labels."""
+    from mcp_guard.guard_absence import (
+        AlertSeverity,
+        GuardAbsenceEvent,
+        WindowAssessment,
+    )
+
+    event = GuardAbsenceEvent(
+        window_id="w-lie",
+        kind=AbsenceKind.TRANSPORT_FAILURE,
+        absent_count=100,
+        attempted=100,
+        kind_absent_rate=1.0,
+    )
+    with pytest.raises(ValueError, match="require evaluated traffic"):
+        WindowAssessment(
+            window_id="w-lie",
+            state=WindowState.HEALTHY,
+            alert=False,
+            accounting_clean=True,
+            severity=AlertSeverity.NONE,
+            attempted=100,
+            evaluated=0,
+            violations=0,
+            absent=100,
+            proceeded_unevaluated=100,
+            absent_rate=1.0,
+            violation_rate=None,
+            events=(event,),
+            reasons=(),
+        )
+    with pytest.raises(ValueError, match="silence states require zero attempted"):
+        WindowAssessment(
+            window_id="w-lie",
+            state=WindowState.NO_TRAFFIC,
+            alert=False,
+            accounting_clean=True,
+            severity=AlertSeverity.NONE,
+            attempted=100,
+            evaluated=100,
+            violations=0,
+            absent=0,
+            proceeded_unevaluated=0,
+            absent_rate=0.0,
+            violation_rate=0.0,
+            events=(),
+            reasons=(),
+        )
+
+
+def test_forged_summary_and_report_rejected() -> None:
+    from mcp_guard.guard_absence import ScenarioReport, WindowSummary
+
+    with pytest.raises(ValueError, match="absent_rate must equal"):
+        WindowSummary(
+            windows=1,
+            attempted=100,
+            evaluated=0,
+            violations=0,
+            absent=100,
+            proceeded_unevaluated=0,
+            absent_rate=0.0,
+            violation_rate=None,
+            state_counts=((WindowState.GUARD_ABSENT, 1),),
+            absent_by_kind=((AbsenceKind.TRANSPORT_FAILURE, 100),),
+            events=(),
+            alert=False,
+            accounting_clean=True,
+        )
+    lying = run_scenario(
+        ChaosScenario(
+            scenario_id="lying-cell-2",
+            kind=AbsenceKind.TRANSPORT_FAILURE,
+            attempted=100,
+            bypass_fraction=1.0,
+            expected_state=WindowState.HEALTHY,
+            expected_alert=False,
+        )
+    )
+    assert lying.passed is False
+    with pytest.raises(ValueError, match="report counts must match"):
+        ScenarioReport(total=1, passed=1, all_passed=True, results=(lying,))
+
+
+def test_event_binding_and_bogus_mapping_keys() -> None:
+    from mcp_guard.guard_absence import GuardAbsenceEvent
+
+    with pytest.raises(ValueError, match="kind must be an AbsenceKind"):
+        GuardAbsenceEvent(
+            window_id="w",
+            kind="transport_failure",  # type: ignore[arg-type]
+            absent_count=1,
+            attempted=1,
+            kind_absent_rate=1.0,
+        )
+    with pytest.raises(ValueError, match="keys must be AbsenceKind"):
+        WindowObservation.from_kind_counts(
+            window_id="w",
+            attempted=1,
+            evaluated=0,
+            violations=0,
+            absent_counts={"transport_failure": 1},  # type: ignore[dict-item]
+        )
+    with pytest.raises(ValueError, match="unpadded"):
+        WindowObservation(window_id=" w-a ", attempted=0, evaluated=0)
+
+
+def test_parser_proceeded_required_and_scenario_heartbeat_not_manufactured() -> None:
+    with pytest.raises(ValueError, match="proceeded_unevaluated is required"):
+        parse_observation_record(
+            {"window_id": "w", "attempted": 10, "evaluated": 10, "violations": 0}
+        )
+    scenario = parse_scenario_record(
+        {
+            "scenario_id": "silence-wire",
+            "kind": None,
+            "attempted": 0,
+            "bypass_fraction": 0.0,
+            "expected_state": "indeterminate",
+            "expected_alert": True,
+        }
+    )
+    assert run_scenario(scenario).passed is True
+
+
+def test_degraded_heartbeat_flowing_traffic_annotates_not_alerts() -> None:
+    """Pinned policy: evaluated traffic proves the path; degradation annotates."""
+    observation = WindowObservation(
+        window_id="w-flow",
+        attempted=100,
+        evaluated=100,
+        heartbeats_expected=100,
+        heartbeats_received=1,
+    )
+    assessment = assess_window(observation)
+    assert assessment.state is WindowState.HEALTHY
+    assert any("heartbeat ratio" in r for r in assessment.reasons)
