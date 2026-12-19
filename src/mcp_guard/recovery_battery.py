@@ -214,9 +214,9 @@ def _type_matches(type_name: str, value: object) -> bool:
     if type_name == "integer":
         return isinstance(value, int) and not isinstance(value, bool)
     if type_name == "number":
-        return (
-            isinstance(value, (int, float)) and not isinstance(value, bool)
-        ) and math.isfinite(float(value))
+        return (isinstance(value, (int, float)) and not isinstance(value, bool)) and math.isfinite(
+            float(value)
+        )
     if type_name == "boolean":
         return isinstance(value, bool)
     return isinstance(value, Mapping)
