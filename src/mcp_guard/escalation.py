@@ -259,9 +259,7 @@ _STRONG_SECRET_SEGMENTS = frozenset(
 # ``--token-count`` (a number) are not over-redacted.
 _FINAL_SECRET_SEGMENTS = frozenset({"key", "token", "auth", "cookie", "session"})
 # Joined single-segment names with no separator to split on.
-_JOINED_SECRET_NAMES = frozenset(
-    {"apikey", "accesstoken", "authtoken", "refreshtoken", "bearer"}
-)
+_JOINED_SECRET_NAMES = frozenset({"apikey", "accesstoken", "authtoken", "refreshtoken", "bearer"})
 # Flags whose value is an HTTP header line; the header NAME inside the
 # value decides (``Authorization: ...``, ``X-Api-Key: ...``).
 _HEADER_FLAGS = frozenset({"-h", "--header"})
