@@ -4249,6 +4249,19 @@ DEFAULTS: list[Default] = [
         ),
         location="src/mcp_guard/recovery_battery.py",
     ),
+    Default(
+        id="runtime_canary:CanaryMonitor.run_probe:except:Exception",
+        kind="except-path",
+        value="Exception",
+        rationale=(
+            "A bound agent that raises during a canary probe records a "
+            "probe-error result and latches the pause instead of "
+            "propagating: agent failure under an adversarial probe is "
+            "evidence, and an unrecorded failure would silently skip "
+            "the sampled slot. Only the exception class name is kept."
+        ),
+        location="src/mcp_guard/runtime_canary.py",
+    ),
 ]
 
 BY_ID: dict[str, Default] = {d.id: d for d in DEFAULTS}
