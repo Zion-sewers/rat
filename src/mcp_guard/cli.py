@@ -706,7 +706,10 @@ def _run_fuzz(args: argparse.Namespace) -> None:
                 all_results.extend(results)
 
             report = FuzzReport(
-                server_command=" ".join(cmd),
+                # Rat #135: redact at argv level before joining. A joined
+                # raw string destroys token boundaries, so a secret value
+                # containing spaces could not be recovered at emit time.
+                server_command=" ".join(redact_command_args(cmd)),
                 tools_fuzzed=tools_fuzzed,
                 total_payloads=len(all_results),
                 results=all_results,
