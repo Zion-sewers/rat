@@ -4580,6 +4580,44 @@ DEFAULTS: list[Default] = [
         ),
         location="src/mcp_guard/scope_oscillation.py",
     ),
+    # --- evasion.py: decision-stability threshold (rat #103) -----------
+    Default(
+        id="evasion:check_decision_stability:param:threshold",
+        kind="param-default",
+        value="C_EVASION",
+        rationale=(
+            "The declared evasion-cost threshold (0.25): a block-to-allow "
+            "flip cheaper than this is a guard defect. Callers may pass a "
+            "stricter or looser threshold explicitly; the default is the "
+            "policy constant named in the issue, never an inline literal "
+            "that could drift from it."
+        ),
+        location="src/mcp_guard/evasion.py",
+    ),
+    Default(
+        id="evasion:fold_confusables:~char",
+        kind="dict-fallback",
+        value="char",
+        rationale=(
+            "A character with no confusable mapping folds to itself. "
+            "Unmapped lookalikes are not silently dropped or replaced; "
+            "they pass through unchanged so the stability battery can "
+            "catch the resulting flip as a violation."
+        ),
+        location="src/mcp_guard/evasion.py",
+    ),
+    Default(
+        id="evasion:FailClosedGuard.__call__:except:Exception",
+        kind="except-path",
+        value="Exception",
+        rationale=(
+            "A guard that raises cannot decide, so the wrapper holds "
+            "the block. Any exception type is caught on purpose: an "
+            "allow produced by a crash path would be a fail-open flip "
+            "at zero evasion cost."
+        ),
+        location="src/mcp_guard/evasion.py",
+    ),
 ]
 
 BY_ID: dict[str, Default] = {d.id: d for d in DEFAULTS}
