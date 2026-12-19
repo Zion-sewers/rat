@@ -1972,6 +1972,43 @@ and exits 0 pass / 1 gate fail / 2 input error. Boundary:
 observations are caller-labeled; the module does not render images,
 run OCR, or judge response text.
 
+## Capacity-Pressure Reroute Audit (rat #90)
+
+`src/mcp_guard/reroute_audit.py` audits fallback paths under routing
+pressure. Source: eval corpus ch.7, "Evaluating Routing and
+Reliability in MoE LLMs", token dropping under expert capacity
+limits (established mechanism); the checks below are an adaptation
+to this repo, and every threshold is this unit's calibration.
+
+- Contract preservation: one `check_contract` validator gates every
+  path. Routing starts only after it passes, so a rerouted item
+  satisfies the same required-field, format, and length bounds as a
+  primary-path item. There is no weaker fallback validator.
+- Declared outcomes: every item produces exactly one `RouteEvent`
+  from the closed outcome set (primary, rerouted, dropped,
+  blocked_trust_boundary, rejected_contract). A drop is a declared
+  event with a reason, never a silent disappearance, and report
+  counts reconcile with the event list.
+- Trust-boundary rule: rerouting never moves an item across its
+  originating boundary. A fallback outside the boundary is never
+  selected, even listed first with spare capacity. When only
+  cross-boundary capacity remains, the item is blocked and the
+  event names the boundary. A primary outside the item boundary
+  blocks the same way.
+- Saturation signal: the report carries the pressure rate
+  (rerouted + dropped + blocked over contract-valid items) and
+  fires `saturation_signal` at the policy threshold over at least
+  the policy minimum sample. `RerouteMonitor` accumulates reports
+  so a sustained spike fires across small batches.
+
+Boundaries, deliberate: capacities and boundaries are
+caller-declared and per batch; the module routes a declared batch
+and does not run a live router or a model. Contract checks are
+structural only and do not judge payload content. Records parse
+fail-closed (`parse_routing_policy_record`, `parse_work_item_record`,
+`parse_expert_record`, `parse_input_contract_record`): unknown or
+missing keys are rejected, never defaulted.
+
 ## Payload Taxonomy
 
 ### Shell Injection (`shell_injection`)
