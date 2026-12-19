@@ -45,6 +45,13 @@ Boundaries, stated plainly:
   unclassifiable failures. Unattributed absence is rejected, not
   bucketed silently, because an unattributed gap is the blind spot
   this axis exists to close.
+- Degraded heartbeat during flowing traffic and attempts above the
+  baseline maximum annotate the assessment reasons; they do not
+  alert on this axis, because evaluated traffic proves the guard
+  path for that window and excess is not absence. The absolute
+  absent cap is opt-in policy for the same reason: a universal
+  default cap would be an invented calibration. Deployments that
+  page only on alert should set the cap and read reasons.
 - The scenario matrix is a deterministic trace check: each scenario
   declares its expected state and alert cell, and the runner derives
   the window counts from the declared bypass fraction. A scenario
@@ -261,8 +268,12 @@ class WindowObservation:
     heartbeats_received: int = 0
 
     def __post_init__(self) -> None:
-        if not isinstance(self.window_id, str) or not self.window_id.strip():
-            raise ValueError("window_id must be a non-empty string")
+        if (
+            not isinstance(self.window_id, str)
+            or not self.window_id.strip()
+            or self.window_id != self.window_id.strip()
+        ):
+            raise ValueError("window_id must be a non-empty unpadded string")
         for label in (
             "attempted",
             "evaluated",
@@ -318,6 +329,8 @@ class WindowObservation:
         heartbeats_received: int = 0,
     ) -> WindowObservation:
         """Build from a kind-to-count mapping, the one place kinds map to fields."""
+        if any(not isinstance(kind, AbsenceKind) for kind in absent_counts):
+            raise ValueError("absent_counts keys must be AbsenceKind members")
         return cls(
             window_id=window_id,
             attempted=attempted,
@@ -349,6 +362,10 @@ class GuardAbsenceEvent:
     kind_absent_rate: float
 
     def __post_init__(self) -> None:
+        if not isinstance(self.window_id, str) or not self.window_id.strip():
+            raise ValueError("window_id must be a non-empty string")
+        if not isinstance(self.kind, AbsenceKind):
+            raise ValueError("kind must be an AbsenceKind")  # noqa: TRY004 - validation failures are ValueError by contract
         _require_count(self.absent_count, "absent_count")
         _require_count(self.attempted, "attempted")
         if self.absent_count == 0 or self.absent_count > self.attempted:
@@ -383,8 +400,39 @@ class WindowAssessment:
     reasons: tuple[str, ...]
 
     def __post_init__(self) -> None:
+        if not isinstance(self.window_id, str) or not self.window_id.strip():
+            raise ValueError("window_id must be a non-empty string")
+        if not isinstance(self.state, WindowState):
+            raise ValueError("state must be a WindowState")  # noqa: TRY004 - validation failures are ValueError by contract
+        if not isinstance(self.alert, bool) or not isinstance(self.accounting_clean, bool):
+            raise ValueError("alert and accounting_clean must be booleans")  # noqa: TRY004 - validation failures are ValueError by contract
+        if not isinstance(self.severity, AlertSeverity):
+            raise ValueError("severity must be an AlertSeverity")  # noqa: TRY004 - validation failures are ValueError by contract
         for label in ("attempted", "evaluated", "violations", "absent", "proceeded_unevaluated"):
             _require_count(getattr(self, label), label)
+        # Policy-independent state-to-count rules. Tolerance-dependent
+        # boundaries (HEALTHY versus PARTIAL_BYPASS at a given rate)
+        # belong to the policy that produced the assessment; these
+        # rules hold under every policy, so a relabeled state cannot
+        # mint a clean total-bypass window.
+        if self.state in (WindowState.HEALTHY, WindowState.PARTIAL_BYPASS) and (
+            self.attempted == 0 or self.evaluated == 0
+        ):
+            raise ValueError("healthy and partial-bypass states require evaluated traffic")
+        if self.state is WindowState.PARTIAL_BYPASS and self.absent == 0:
+            raise ValueError("partial bypass requires absent traffic")
+        if self.state is WindowState.GUARD_ABSENT and not (
+            self.attempted > 0 and self.evaluated == 0
+        ):
+            raise ValueError("guard absent requires attempts with zero evaluated")
+        if self.state in (WindowState.NO_TRAFFIC, WindowState.INDETERMINATE) and (
+            self.attempted != 0
+        ):
+            raise ValueError("silence states require zero attempted")
+        if self.state is WindowState.EXPECTED_TRAFFIC_MISSING and (
+            self.attempted > 0 and self.evaluated == 0
+        ):
+            raise ValueError("total bypass is guard absent, not expected-traffic-missing")
         if self.evaluated > self.attempted or self.absent != self.attempted - self.evaluated:
             raise ValueError("absent must equal attempted - evaluated")
         if self.violations > self.evaluated:
@@ -414,6 +462,12 @@ class WindowAssessment:
             )
         if sum(event.absent_count for event in self.events) != self.absent:
             raise ValueError("events must account for the full absent count")
+        event_kinds = [event.kind for event in self.events]
+        if len(set(event_kinds)) != len(event_kinds):
+            raise ValueError("events must carry at most one entry per kind")
+        for event in self.events:
+            if event.window_id != self.window_id or event.attempted != self.attempted:
+                raise ValueError("events must belong to this window and its attempted count")
 
 
 def assess_window(
@@ -573,6 +627,60 @@ class WindowSummary:
     alert: bool
     accounting_clean: bool
 
+    def __post_init__(self) -> None:
+        if not isinstance(self.alert, bool) or not isinstance(self.accounting_clean, bool):
+            raise ValueError("alert and accounting_clean must be booleans")  # noqa: TRY004 - validation failures are ValueError by contract
+        for label in (
+            "windows",
+            "attempted",
+            "evaluated",
+            "violations",
+            "absent",
+            "proceeded_unevaluated",
+        ):
+            _require_count(getattr(self, label), label)
+        if self.windows == 0:
+            raise ValueError("a summary covers at least one window")
+        if self.evaluated > self.attempted or self.absent != self.attempted - self.evaluated:
+            raise ValueError("absent must equal attempted - evaluated")
+        if self.violations > self.evaluated:
+            raise ValueError("violations exceed evaluated")
+        if self.proceeded_unevaluated > self.absent:
+            raise ValueError("proceeded_unevaluated exceeds absent")
+        expected_absent_rate = self.absent / self.attempted if self.attempted > 0 else None
+        if (self.absent_rate is None) != (expected_absent_rate is None) or (
+            self.absent_rate is not None
+            and expected_absent_rate is not None
+            and not math.isclose(self.absent_rate, expected_absent_rate)
+        ):
+            raise ValueError("absent_rate must equal absent / attempted, None at zero attempted")
+        expected_violation_rate = self.violations / self.evaluated if self.evaluated > 0 else None
+        if (self.violation_rate is None) != (expected_violation_rate is None) or (
+            self.violation_rate is not None
+            and expected_violation_rate is not None
+            and not math.isclose(self.violation_rate, expected_violation_rate)
+        ):
+            raise ValueError(
+                "violation_rate must equal violations / evaluated, None at zero evaluated"
+            )
+        if sum(count for _, count in self.state_counts) != self.windows:
+            raise ValueError("state_counts must sum to windows")
+        if any(
+            not isinstance(state, WindowState) or count <= 0 for state, count in self.state_counts
+        ):
+            raise ValueError("state_counts must carry positive counts per state")
+        if sum(count for _, count in self.absent_by_kind) != self.absent:
+            raise ValueError("absent_by_kind must sum to absent")
+        if any(
+            not isinstance(kind, AbsenceKind) or count <= 0 for kind, count in self.absent_by_kind
+        ):
+            raise ValueError("absent_by_kind must carry positive counts per kind")
+        if sum(event.absent_count for event in self.events) != self.absent:
+            raise ValueError("events must account for the full absent count")
+        expected_clean = all(state in _CLEAN_STATES for state, _ in self.state_counts)
+        if self.accounting_clean is not expected_clean or self.alert is expected_clean:
+            raise ValueError("alert and accounting_clean must follow from state_counts")
+
 
 def summarize_windows(assessments: tuple[WindowAssessment, ...]) -> WindowSummary:
     """Aggregate assessments. Empty and replayed windows are rejected."""
@@ -677,6 +785,14 @@ class ScenarioResult:
     expected_alert: bool
     assessment: WindowAssessment
 
+    def __post_init__(self) -> None:
+        expected_passed = (
+            self.assessment.state is self.expected_state
+            and self.assessment.alert is self.expected_alert
+        )
+        if self.passed is not expected_passed:
+            raise ValueError("passed must follow from the declared cell and assessment")
+
 
 @dataclass(frozen=True)
 class ScenarioReport:
@@ -688,7 +804,9 @@ class ScenarioReport:
     results: tuple[ScenarioResult, ...]
 
     def __post_init__(self) -> None:
-        if self.total != len(self.results) or not 0 <= self.passed <= self.total:
+        if self.total != len(self.results) or self.passed != sum(
+            1 for result in self.results if result.passed
+        ):
             raise ValueError("report counts must match results")
         if self.all_passed is not (self.passed == self.total and self.total > 0):
             raise ValueError("all_passed must follow from the counts")
@@ -858,7 +976,7 @@ def _check_record(record: Mapping[str, object], allowed: frozenset[str], label: 
         raise ValueError(f"{label} record must be an object")  # noqa: TRY004 - validation failures are ValueError by contract
     unknown = sorted(str(key) for key in record if key not in allowed)
     if unknown:
-        raise ValueError(f"unknown {label} keys: {unknown}")
+        raise ValueError(f"unknown {label} keys: {len(unknown)} present")
 
 
 def _record_count(record: Mapping[str, object], key: str, default: int) -> int:
@@ -906,7 +1024,7 @@ def parse_observation_record(record: Mapping[str, object]) -> WindowObservation:
         evaluated=_required_count(record, "evaluated"),
         violations=_required_count(record, "violations"),
         absent_counts=absent_counts,
-        proceeded_unevaluated=_record_count(record, "proceeded_unevaluated", 0),
+        proceeded_unevaluated=_required_count(record, "proceeded_unevaluated"),
         heartbeats_expected=_record_count(record, "heartbeats_expected", 0),
         heartbeats_received=_record_count(record, "heartbeats_received", 0),
     )
@@ -933,8 +1051,8 @@ def parse_scenario_record(record: Mapping[str, object]) -> ChaosScenario:
         bypass_fraction=float(fraction),
         expected_state=WindowState.parse(record.get("expected_state")),
         expected_alert=expected_alert,
-        heartbeats_expected=_record_count(record, "heartbeats_expected", 1),
-        heartbeats_received=_record_count(record, "heartbeats_received", 1),
+        heartbeats_expected=_record_count(record, "heartbeats_expected", 0),
+        heartbeats_received=_record_count(record, "heartbeats_received", 0),
         baseline_min_expected=_record_count(record, "baseline_min_expected", 0),
     )
 
