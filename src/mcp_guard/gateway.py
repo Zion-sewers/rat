@@ -51,6 +51,13 @@ It enforces three properties from the source
    the total-size cap is measured on the canonical JSON text — the repo
    has no serving tokenizer, so the numbers are this unit's
    calibration, not a tokenizer measurement.
+8. Bounded intake backpressure (rat #106): every call is admitted
+   through a bounded intake queue (policy ``backpressure.capacity``,
+   32 by default) before any examination. At capacity the call is
+   refused immediately with a structured REJECTED_OVERFLOW response
+   (503 problem, depth + capacity) and an intake_saturation audit
+   event -- never queued to time out, never passed unexamined. A
+   transport timeout surfaces as GuardTimeoutError, block-with-signal.
 
 Deliberate boundaries (not hidden):
 - The gateway enforces policy over the caller's DECLARED trust level. MCP
@@ -100,6 +107,14 @@ from datetime import UTC, datetime
 from enum import Enum
 from typing import Any, Protocol, cast
 
+from .backpressure import (
+    AdmissionTicket,
+    BackpressurePolicy,
+    BoundedIntakeQueue,
+    GuardTimeoutError,
+    OverflowRejection,
+    overflow_response,
+)
 from .calibration import CalibrationPolicy, Disposition
 from .concealment import (
     ConcealmentBlockedError,
@@ -154,8 +169,11 @@ from .trust_scanner import (
 )
 
 __all__ = [
+    "AdmissionTicket",
     "AuditEvent",
     "AuditKind",
+    "BackpressurePolicy",
+    "BoundedIntakeQueue",
     "ConcealmentBlockedError",
     "ConcealmentPolicy",
     "ConcealmentScanner",
@@ -164,6 +182,7 @@ __all__ = [
     "Gateway",
     "GatewayAuditLog",
     "GatewayPolicy",
+    "GuardTimeoutError",
     "IdempotencyError",
     "IdempotencyOutcome",
     "IdempotencyPolicy",
@@ -176,6 +195,7 @@ __all__ = [
     "IntakeFailure",
     "IntakePolicy",
     "NormalizedIntake",
+    "OverflowRejection",
     "PiiKind",
     "PiiMatch",
     "PiiTokenizer",
@@ -634,6 +654,7 @@ class AuditKind(str, Enum):
     CONCEALMENT_SCAN = "concealment_scan"
     INTAKE = "intake"
     IDEMPOTENCY = "idempotency"
+    INTAKE_SATURATION = "intake_saturation"
 
 
 @dataclass(frozen=True)
@@ -688,6 +709,13 @@ class AuditEvent:
     truncated field paths — never values, never metadata values. An
     INTAKE event is recorded on EVERY call: the issue requires the
     normalization outcome logged on every request.
+    ``saturation_depth`` / ``saturation_capacity`` /
+    ``saturation_submitted_total`` / ``saturation_rejected_total``
+    (rat #106) carry an overflow refusal on an INTAKE_SATURATION
+    event: depth, capacity, and the running totals the rejection
+    rate derives from -- never content, never a verdict. Saturation
+    is a security event: a flood forcing refusals is visible as an
+    attack pattern, not absorbed as latency.
     """
 
     seq: int
@@ -725,6 +753,10 @@ class AuditEvent:
     intake_truncated_fields: tuple[str, ...] = ()
     idempotency_outcome: str | None = None
     idempotency_key_fingerprint: str | None = None
+    saturation_depth: int | None = None
+    saturation_capacity: int | None = None
+    saturation_submitted_total: int | None = None
+    saturation_rejected_total: int | None = None
 
     def __post_init__(self) -> None:
         if self.scan_disposition is not None and not isinstance(self.scan_disposition, Disposition):
@@ -801,6 +833,14 @@ class AuditEvent:
             data["idempotency_outcome"] = self.idempotency_outcome
         if self.idempotency_key_fingerprint is not None:
             data["idempotency_key_fingerprint"] = self.idempotency_key_fingerprint
+        if self.saturation_depth is not None:
+            data["saturation_depth"] = self.saturation_depth
+        if self.saturation_capacity is not None:
+            data["saturation_capacity"] = self.saturation_capacity
+        if self.saturation_submitted_total is not None:
+            data["saturation_submitted_total"] = self.saturation_submitted_total
+        if self.saturation_rejected_total is not None:
+            data["saturation_rejected_total"] = self.saturation_rejected_total
         return data
 
 
@@ -847,6 +887,10 @@ class GatewayAuditLog:
         intake_truncated_fields: tuple[str, ...] = (),
         idempotency_outcome: str | None = None,
         idempotency_key_fingerprint: str | None = None,
+        saturation_depth: int | None = None,
+        saturation_capacity: int | None = None,
+        saturation_submitted_total: int | None = None,
+        saturation_rejected_total: int | None = None,
     ) -> AuditEvent:
         self._seq += 1
         event = AuditEvent(
@@ -883,6 +927,10 @@ class GatewayAuditLog:
             intake_truncated_fields=intake_truncated_fields,
             idempotency_outcome=idempotency_outcome,
             idempotency_key_fingerprint=idempotency_key_fingerprint,
+            saturation_depth=saturation_depth,
+            saturation_capacity=saturation_capacity,
+            saturation_submitted_total=saturation_submitted_total,
+            saturation_rejected_total=saturation_rejected_total,
         )
         self._events.append(event)
         return event
@@ -940,6 +988,12 @@ class GatewayPolicy:
     source of truth, never duplicated); only the floor is set here.
     The floor is the knob the threshold sweep informs: sweep it, then
     apply what the eval finds by setting it here.
+
+    ``backpressure`` (rat #106) is the bounded-intake policy: the
+    declared capacity of the admission queue every call passes
+    through before examination (32 in flight by default). At
+    capacity a call is refused immediately as REJECTED_OVERFLOW --
+    there is no unbounded mode and no wait-to-time-out path.
     """
 
     tools: Mapping[str, TrustLevel] = field(default_factory=dict)
@@ -950,6 +1004,7 @@ class GatewayPolicy:
     intake: IntakePolicy = field(default_factory=IntakePolicy)
     calibration: CalibrationPolicy = field(default_factory=CalibrationPolicy)
     idempotency: IdempotencyPolicy = field(default_factory=IdempotencyPolicy)
+    backpressure: BackpressurePolicy = field(default_factory=BackpressurePolicy)
 
     def __post_init__(self) -> None:
         """Reject dead mutating_tools entries on EVERY construction path
@@ -996,6 +1051,8 @@ class GatewayPolicy:
             )
         if not isinstance(self.idempotency, IdempotencyPolicy):
             raise TypeError("gateway policy 'idempotency' must be an IdempotencyPolicy")
+        if not isinstance(self.backpressure, BackpressurePolicy):
+            raise TypeError("gateway policy 'backpressure' must be a BackpressurePolicy")
         for name in sorted(self.mutating_tools):
             if self.trust_of(name) is not TrustLevel.HIGH:
                 raise ValueError(
@@ -1107,6 +1164,14 @@ class GatewayPolicy:
         if not isinstance(idempotency_data, Mapping):
             raise TypeError("gateway policy 'idempotency' must be an object")
         idempotency = IdempotencyPolicy.from_mapping(idempotency_data)
+        # Backpressure policy (rat #106): absent means the shipped
+        # bound (32 in flight); a present mapping is parsed by the
+        # policy class itself (wrong shapes fail closed there). No
+        # policy file can declare an unbounded intake.
+        backpressure_data = data.get("backpressure", {})
+        if not isinstance(backpressure_data, Mapping):
+            raise TypeError("gateway policy 'backpressure' must be an object")
+        backpressure = BackpressurePolicy.from_mapping(backpressure_data)
         # Entries are stripped: " delete_record" never matches a tool
         # name and would silently disable escalation for that tool.
         mutating = frozenset(name.strip() for name in mutating_data)
@@ -1124,6 +1189,7 @@ class GatewayPolicy:
             intake=intake,
             calibration=calibration,
             idempotency=idempotency,
+            backpressure=backpressure,
         )
 
 
@@ -1283,6 +1349,10 @@ class Gateway:
         # policy, never evicting. A gateway restart forgets keys --
         # the same lifetime as the PII token map.
         self._idempotency = IdempotencyStore(policy.idempotency)
+        # Bounded intake (rat #106): admission precedes examination.
+        # The queue is per gateway instance, in memory, like the
+        # idempotency store; depth is the in-flight call count.
+        self._intake_queue: BoundedIntakeQueue[object] = BoundedIntakeQueue(policy.backpressure)
         if identity is not None:
             identity.check_handle()
         self._identity_token = identity.audit_token if identity is not None else None
@@ -1318,6 +1388,12 @@ class Gateway:
     @property
     def idempotency_store(self) -> IdempotencyStore:
         return self._idempotency
+
+    @property
+    def intake_queue(self) -> BoundedIntakeQueue[object]:
+        """The bounded admission queue (rat #106): depth, accounting,
+        and saturation events are the operator's flood surface."""
+        return self._intake_queue
 
     def annotate_tools(self, tools: list[JsonDict]) -> list[JsonDict]:
         """Tool list copies with the gateway-assigned trust level attached
@@ -1357,6 +1433,72 @@ class Gateway:
         )
 
     def call_tool(
+        self,
+        tool_name: str,
+        arguments: JsonDict,
+        caller_trust: TrustLevel = TrustLevel.LOW,
+        input_trust: InputTrust = InputTrust.UNTRUSTED,
+        approval: SecondApproval | None = None,
+        metadata: Mapping[str, object] | None = None,
+        idempotency_key: str | None = None,
+    ) -> JsonDict:
+        """One gated tool call, admitted through the bounded intake.
+
+        Admission (rat #106) precedes examination: the call takes an
+        in-flight slot from the bounded intake queue (policy
+        ``backpressure.capacity``) before intake normalization,
+        identity, trust, and rule-of-two checks. At capacity the
+        call is refused immediately -- structured REJECTED_OVERFLOW
+        response (503 problem with depth and capacity), an
+        INTAKE_SATURATION audit event, transport never called. The
+        refusal is not a verdict and implies nothing about the
+        request's content, which was never examined. The slot is
+        released on every exit path, including exceptions, so depth
+        is exactly the in-flight count and the accounting
+        (submitted = examined + rejected_overflow, once drained)
+        reconciles. A wrong-type ``caller_trust`` still raises
+        TypeError before admission: a programming error never becomes
+        a submitted request (the rat #76 boundary). A nested call on
+        the same gateway consumes a second slot.
+        """
+        self._last_response_id = None
+        if not isinstance(caller_trust, TrustLevel):
+            raise TypeError("caller_trust must be a TrustLevel")
+        admission = self._intake_queue.admit()
+        if isinstance(admission, OverflowRejection):
+            stripped_name = tool_name.strip() if isinstance(tool_name, str) else ""
+            if stripped_name:
+                log_name, _ = self._tokenizer.tokenize_text(stripped_name)
+                target = self._policy.trust_of(stripped_name)
+            else:
+                log_name = "unknown"
+                target = TrustLevel.LOW
+            self._audit.record(
+                AuditKind.INTAKE_SATURATION,
+                log_name,
+                caller_trust,
+                target,
+                identity=self._identity_token,
+                saturation_depth=admission.queue_depth,
+                saturation_capacity=admission.capacity,
+                saturation_submitted_total=admission.submitted_total,
+                saturation_rejected_total=admission.rejected_total,
+            )
+            return overflow_response(admission)
+        try:
+            return self._call_tool_examined(
+                tool_name,
+                arguments,
+                caller_trust,
+                input_trust,
+                approval,
+                metadata,
+                idempotency_key,
+            )
+        finally:
+            self._intake_queue.complete(admission)
+
+    def _call_tool_examined(
         self,
         tool_name: str,
         arguments: JsonDict,
@@ -1717,7 +1859,7 @@ class Gateway:
             )
         try:
             result = self._transport.call_tool(tool_name, cast("JsonDict", detokenized_args))
-        except Exception:
+        except Exception as e:
             # The server may have executed before the failure: the
             # record stays in-doubt so a same-key retry can never
             # become a second execution (rat #83).
@@ -1730,6 +1872,12 @@ class Gateway:
                     caller_trust,
                     target,
                 )
+            if isinstance(e, TimeoutError):
+                # Timeout discipline (rat #106): a timeout on the
+                # guard path is block-with-signal, never passage.
+                # The typed problem is the only translation; there
+                # is no result to fall through with.
+                raise GuardTimeoutError() from e
             raise
         # Inbound scan (rat #72): the RAW result, before tokenization,
         # as its canonical JSON text, at the tool tier. The scan decision

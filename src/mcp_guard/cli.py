@@ -8,11 +8,19 @@ import json
 import logging
 import math
 import sys
+import threading
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Iterable, Mapping
 from pathlib import Path
 from typing import cast
 
+from .backpressure import (
+    BackpressurePolicy,
+    BoundedIntakeQueue,
+    GuardTimeoutError,
+    OverflowRejection,
+    overflow_response,
+)
 from .calibration import (
     CalibrationCase,
     CalibrationPolicy,
@@ -753,6 +761,110 @@ class _GatewaySession:
         self.task_counter = 0
 
 
+class _BoundedLineIntake:
+    """Bounded stdin intake for the gateway session (rat #106).
+
+    A producer thread reads lines and submits each to a
+    ``BoundedIntakeQueue`` (capacity from the gateway policy's
+    ``backpressure`` section); the session thread drains FIFO and
+    handles one line at a time, preserving session order for
+    admitted lines. A line submitted at capacity is refused
+    immediately: the producer prints the explicit
+    ``rejected_overflow`` line (serialized with handler output by
+    the print lock) instead of the line queueing unbounded in the
+    stdin pipe, absorbed as latency. Blank lines are not requests
+    and are never submitted. The accounting is the operator's
+    reconciliation surface on the ``gateway_closed`` line:
+    submitted = examined + rejected_overflow once drained.
+    """
+
+    def __init__(
+        self,
+        lines: Iterable[str],
+        policy: BackpressurePolicy,
+        print_lock: threading.Lock,
+    ) -> None:
+        self._lines = lines
+        self._queue: BoundedIntakeQueue[str] = BoundedIntakeQueue(policy)
+        self._print_lock = print_lock
+        self._condition = threading.Condition()
+        self._producer_done = False
+        self._producer_error: BaseException | None = None
+        self._thread = threading.Thread(target=self._produce, daemon=True)
+
+    @property
+    def queue(self) -> BoundedIntakeQueue[str]:
+        return self._queue
+
+    def start(self) -> None:
+        self._thread.start()
+
+    def _produce(self) -> None:
+        try:
+            for raw in self._lines:
+                line = raw.strip()
+                if not line:
+                    continue
+                outcome = self._queue.submit(line)
+                if isinstance(outcome, OverflowRejection):
+                    response = overflow_response(outcome)
+                    with self._print_lock:
+                        print(
+                            json.dumps(
+                                {
+                                    "rejected_overflow": True,
+                                    "error_code": "REJECTED_OVERFLOW",
+                                    "problem": response.get("problem"),
+                                    "result": response,
+                                }
+                            ),
+                            flush=True,
+                        )
+                with self._condition:
+                    self._condition.notify_all()
+        except BaseException as e:  # noqa: BLE001 - re-raised on the session thread
+            self._producer_error = e
+        finally:
+            with self._condition:
+                self._producer_done = True
+                self._condition.notify_all()
+
+    def run(self, handle: Callable[[str], None]) -> None:
+        """Drain admitted lines FIFO until EOF and the queue is empty.
+
+        A producer failure (broken stdin) re-raises here, on the
+        session thread, after admitted lines are handled, so the
+        caller's abnormal-exit teardown path sees it exactly as a
+        direct stdin iteration failure.
+        """
+        self.start()
+        while True:
+            with self._condition:
+                while self._queue.depth() == 0 and not self._producer_done:
+                    self._condition.wait()
+                if self._queue.depth() == 0 and self._producer_done:
+                    break
+
+            def locked_handle(line: str) -> None:
+                with self._print_lock:
+                    handle(line)
+
+            self._queue.drain_one(locked_handle)
+        self._thread.join()
+        if self._producer_error is not None:
+            raise self._producer_error
+
+    def accounting_dict(self) -> JsonDict:
+        accounting = self._queue.accounting()
+        return {
+            "capacity": self._queue.capacity,
+            "submitted": accounting.submitted,
+            "examined": accounting.examined,
+            "rejected_overflow": accounting.rejected_overflow,
+            "queued": accounting.queued,
+        }
+
+
 def _scrub_text(text: str) -> str:
     """Tokenize detected-class PII spans out of one stdout string (rat #69).
 
@@ -1113,6 +1225,7 @@ def _handle_gateway_line(session: _GatewaySession, line: str) -> None:
         IdempotencyError,
         InboundScanBlockedError,
         InboundScanEscalationError,
+        GuardTimeoutError,
     ) as e:
         # Identity denials (rat #70) print the same denied line as trust
         # denials, with the audit delta carrying the identity_denied /
@@ -1121,7 +1234,9 @@ def _handle_gateway_line(session: _GatewaySession, line: str) -> None:
         # denials (rat #75, round-1 fix-forward) print the same line:
         # the gateway records the CONCEALMENT_SCAN event before raising,
         # so the audit delta carries the trip — an enforce-mode trip
-        # must deny one call, not end the session.
+        # must deny one call, not end the session. A guard timeout
+        # (rat #106) prints the same denied line: block-with-signal,
+        # never a result the harness could mistake for passage.
         print(
             json.dumps(
                 {
@@ -1189,6 +1304,29 @@ def _handle_gateway_line(session: _GatewaySession, line: str) -> None:
                     "tool": log_tool,
                     "fallback": True,
                     "error_code": intake_fail.intake_error_code,
+                    "problem": result.get("problem"),
+                    "result": result,
+                    "audit": audit_delta,
+                }
+            )
+        )
+        return
+    saturation = next(
+        (event for event in audit_events if event.kind is AuditKind.INTAKE_SATURATION),
+        None,
+    )
+    if saturation is not None:
+        # Bounded intake (rat #106): an overflow refusal is not a
+        # result and not a verdict. The line carries the explicit
+        # top-level marker plus the stable code, so a consumer need
+        # not parse the result body to tell saturation from a tool
+        # result; the structured rejection stays in "result".
+        print(
+            json.dumps(
+                {
+                    "tool": log_tool,
+                    "rejected_overflow": True,
+                    "error_code": "REJECTED_OVERFLOW",
                     "problem": result.get("problem"),
                     "result": result,
                     "audit": audit_delta,
@@ -1354,12 +1492,15 @@ def _run_gateway(args: argparse.Namespace) -> None:
                     print(json.dumps({"tools": scrub_for_output(tools, PiiTokenizer())}))
         else:
             print(json.dumps({"servers": list(registry.names)}))
+        # Bounded intake (rat #106): stdin lines enter through the
+        # bounded queue, never an unbounded pipe backlog. The print
+        # lock serializes producer rejection lines with handler
+        # output; handler output itself is one line per request.
+        intake = _BoundedLineIntake(sys.stdin, policy.backpressure, threading.Lock())
         loop_done = False
         try:
             if startup_error is None:
-                for line in sys.stdin:
-                    if line.strip():
-                        _handle_gateway_line(session, line.strip())
+                intake.run(lambda line: _handle_gateway_line(session, line))
             loop_done = True
         finally:
             # An abnormal exit of the line loop (an unhandled error inside
@@ -1414,6 +1555,10 @@ def _run_gateway(args: argparse.Namespace) -> None:
                 500,
                 "the gateway session failed to start; see the error member",
             ).to_dict()
+        # Intake accounting (rat #106): the operator reconciliation
+        # surface. Submitted lines terminated as examined or
+        # rejected_overflow; nothing passed unexamined.
+        closing["intake"] = intake.accounting_dict()
         if gateway_audit is not None:
             closing["audit"] = gateway_audit
         if server_audits is not None:
