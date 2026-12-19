@@ -42,6 +42,32 @@ def _payload_reflected(payload_value: object, text: str) -> bool:
     return stripped in text
 
 
+def _subtract_payload_echo(payload_value: object, text_lower: str) -> str:
+    """Remove payload-originated spans from lowercased response text.
+
+    The info-leak keyword scan must judge what the server added, not what
+    it reflected: several payloads contain leak keywords themselves, so an
+    echo server scored a HIGH info-leak for bouncing our own words back
+    (rat#133). Mirrors ``_payload_reflected``: verbatim and quote-stripped
+    forms, and payloads shorter than 6 chars are never subtracted, because
+    erasing a 1-char payload from the text would delete that letter from
+    real keywords and mask a genuine leak. Each span is replaced with a
+    space so removal cannot join the surrounding halves into a keyword
+    that was never present. Keywords outside every reflected span survive
+    and still count as leaks.
+    """
+    s = str(payload_value)
+    forms = {s.lower(), s.strip("'\"").lower()}
+    # The length guard applies per form, not just to the raw payload:
+    # quote padding must not smuggle a 1-char core past it, or subtracting
+    # that core would erase letters from genuine leak keywords elsewhere
+    # in the response.
+    for form in sorted(forms, key=len, reverse=True):
+        if len(form) >= 6:
+            text_lower = text_lower.replace(form, " ")
+    return text_lower
+
+
 class ResultCategory(Enum):
     SAFE = "safe"
     FINDING = "finding"
@@ -427,8 +453,11 @@ class FuzzEngine:
                 response_preview=text[:200],
             )
 
+        # Scan only what the server added: keywords inside a reflected
+        # copy of our own payload are not a leak (rat#133).
+        scan_text = _subtract_payload_echo(payload.value, text_lower)
         leaked = any(
-            kw in text_lower
+            kw in scan_text
             for kw in (
                 "traceback",
                 "exception",
