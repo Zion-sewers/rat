@@ -4750,6 +4750,61 @@ DEFAULTS: list[Default] = [
         ),
         location="src/mcp_guard/quarantine.py",
     ),
+    Default(
+        id="quarantine:load_streak_entries:streak",
+        kind="dict-fallback",
+        value="None",
+        rationale=(
+            "A streak entry without a streak count is malformed "
+            "state; None fails the load loudly instead of "
+            "fabricating a sustained-pass count."
+        ),
+        location="src/mcp_guard/quarantine.py",
+    ),
+    Default(
+        id="quarantine:load_streak_entries:bug_ref",
+        kind="dict-fallback",
+        value="None",
+        rationale=(
+            "A streak entry without its bound bug reference cannot "
+            "be trusted to belong to the current record; None "
+            "fails the load instead of inheriting a streak."
+        ),
+        location="src/mcp_guard/quarantine.py",
+    ),
+    Default(
+        id="quarantine:_surface_prompts:GITHUB_ACTIONS",
+        kind="dict-fallback",
+        value="None",
+        rationale=(
+            "Outside GitHub Actions there is no annotation "
+            "channel; prompts print to stderr in plain form so a "
+            "local run still surfaces them to the owner."
+        ),
+        location="src/mcp_guard/quarantine.py",
+    ),
+    Default(
+        id="quarantine:_surface_prompts:GITHUB_STEP_SUMMARY",
+        kind="dict-fallback",
+        value="None",
+        rationale=(
+            "No job summary path means no summary file to append; "
+            "the warning annotations already delivered the prompt, "
+            "so absence skips only the duplicate surface."
+        ),
+        location="src/mcp_guard/quarantine.py",
+    ),
+    Default(
+        id="quarantine:_surface_prompts:except:OSError",
+        kind="except-path",
+        value="OSError",
+        rationale=(
+            "A job summary that cannot be written must not fail "
+            "the audit after annotations already surfaced the "
+            "prompt; the report and exit code stay authoritative."
+        ),
+        location="src/mcp_guard/quarantine.py",
+    ),
 ]
 
 BY_ID: dict[str, Default] = {d.id: d for d in DEFAULTS}
