@@ -20,6 +20,7 @@ from pathlib import Path
 
 import pytest
 
+from mcp_guard.closed_types import RuleId
 from mcp_guard.escalation import (
     EscalationRequiredError,
     InputTrust,
@@ -702,7 +703,7 @@ def _result(
         probe_name=probe_name,
         payload_value=payload_value,
         category=category,
-        rule_id="R1",
+        rule_id=RuleId.SHELL_INJECTION,
         severity=severity,
         detail=detail,
         response_preview=response_preview,

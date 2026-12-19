@@ -56,6 +56,7 @@ from typing import Any
 import pytest
 
 from mcp_guard.cli import main
+from mcp_guard.closed_types import RuleId
 from mcp_guard.delivery import (
     DeliveryStatus,
     verify_delivery,
@@ -362,7 +363,7 @@ def _result(
         probe_name="q",
         payload_value="x",
         category=category,
-        rule_id="r",
+        rule_id=RuleId.SHELL_INJECTION,
         severity=severity,
         detail=detail,
         response_preview=preview,
@@ -636,7 +637,7 @@ def test_sarif_error_probes_use_probe_error_rule() -> None:
     probe_errors = [r for r in sarif_results if r["ruleId"] == "probe-error"]
     assert len(probe_errors) == 1
     assert "Unexpected exception: boom" in probe_errors[0]["message"]["text"]
-    findings = [r for r in sarif_results if r["ruleId"] == "r"]
+    findings = [r for r in sarif_results if r["ruleId"] == "shell-injection"]
     assert len(findings) == 1
     props = data["runs"][0]["properties"]
     assert props["mcp-guard.errors"] == "1"
@@ -773,7 +774,7 @@ def test_sarif_inconclusive_results_carry_rule_id() -> None:
     sarif_results = json.loads(buf.getvalue())["runs"][0]["results"]
     assert len(sarif_results) == 1
     assert sarif_results[0]["ruleId"] == "fault-delivery-unconfirmed"
-    assert sarif_results[0]["message"]["text"].startswith("r: ")
+    assert sarif_results[0]["message"]["text"].startswith("shell-injection: ")
 
 
 def test_override_note_prints_only_where_t2_was_suppressed() -> None:

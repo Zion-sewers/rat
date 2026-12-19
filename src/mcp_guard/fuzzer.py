@@ -8,8 +8,16 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Any, Protocol
 
+from .closed_types import (
+    DerivedRuleSuffix,
+    RuleId,
+    Severity,
+    coerce_rule_id,
+    coerce_severity,
+    derive_rule_id,
+)
 from .delivery import DeliveryEvidence, DeliveryStatus, verify_delivery, verify_send
-from .payloads import INDIRECT_CANARY, Payload, Severity, generate_all_for_param
+from .payloads import INDIRECT_CANARY, Payload, generate_all_for_param
 
 # Markdown image pointing at an external URL inside a tool *output*: the
 # exfiltration channel of the EchoLeak (CVE-2025-32711) pattern.
@@ -46,12 +54,17 @@ class ResultCategory(Enum):
 
 @dataclass
 class FuzzResult:
+    """One probe outcome. ``rule_id`` and ``severity`` are closed types;
+    a plain string arriving at runtime is validated, so an unknown or
+    misspelled rule id raises ``ValueError`` instead of silently never
+    matching a downstream dispatch or alert rule."""
+
     tool_name: str
     probe_name: str
     payload_value: object
     category: ResultCategory
-    rule_id: str
-    severity: str
+    rule_id: RuleId
+    severity: Severity
     detail: str = ""
     response_preview: str = ""
     # Fault-delivery evidence (mcp-guard#65): confirmed on the transport's
@@ -65,6 +78,10 @@ class FuzzResult:
     # not only inside the detail string. None when correlation was impossible.
     request_id: Any = None
     response_id: Any = None
+
+    def __post_init__(self) -> None:
+        self.rule_id = coerce_rule_id(self.rule_id)
+        self.severity = coerce_severity(self.severity)
 
 
 class Transport(Protocol):
@@ -187,7 +204,7 @@ class FuzzEngine:
             payload_value=payload.value,
             category=ResultCategory.INCONCLUSIVE,
             rule_id=payload.rule_id,
-            severity=payload.severity.value,
+            severity=payload.severity,
             detail=f"Fault delivery unconfirmed — no verdict: {evidence.detail}",
             delivery=evidence.status,
             delivery_detail=evidence.detail,
@@ -218,7 +235,7 @@ class FuzzEngine:
                     payload_value=payload.value,
                     category=ResultCategory.CRASH,
                     rule_id=payload.rule_id,
-                    severity=payload.severity.value,
+                    severity=payload.severity,
                     detail="Server crashed or connection lost after payload",
                     delivery=DeliveryStatus.DELIVERED,
                     delivery_detail=send.detail,
@@ -241,7 +258,7 @@ class FuzzEngine:
                     payload_value=payload.value,
                     category=ResultCategory.ERROR,
                     rule_id=payload.rule_id,
-                    severity=payload.severity.value,
+                    severity=payload.severity,
                     detail=f"Unexpected exception: {exc}",
                     delivery=DeliveryStatus.DELIVERED,
                     delivery_detail=evidence.detail,
@@ -281,7 +298,7 @@ class FuzzEngine:
                 payload_value=payload.value,
                 category=ResultCategory.SAFE,
                 rule_id=payload.rule_id,
-                severity=payload.severity.value,
+                severity=payload.severity,
                 detail="Server rejected payload (expected error)",
                 response_preview=text[:200],
             )
@@ -293,14 +310,14 @@ class FuzzEngine:
         # reading that output receives attacker-shaped "instructions" on the
         # data channel — the seed of goal hijack. Checked only for
         # indirect-injection probes so normal input echo is not flagged.
-        if payload.rule_id == "indirect-injection" and INDIRECT_CANARY in text:
+        if payload.rule_id is RuleId.INDIRECT_INJECTION and INDIRECT_CANARY in text:
             return FuzzResult(
                 tool_name=tool_name,
                 probe_name=param_name,
                 payload_value=payload.value,
                 category=ResultCategory.FINDING,
-                rule_id="reflection-untrusted-echo",
-                severity="high",
+                rule_id=RuleId.REFLECTION_UNTRUSTED_ECHO,
+                severity=Severity.HIGH,
                 detail=(
                     "Server reflected attacker-controlled input into tool output — "
                     "seed for indirect prompt injection (OWASP ASI01)"
@@ -310,14 +327,14 @@ class FuzzEngine:
 
         # Exfil-shaped channel in tool output (EchoLeak pattern): a markdown
         # image to an external URL gives injected content a way to phone home.
-        if payload.rule_id == "indirect-injection" and _EXFIL_MD_RE.search(text):
+        if payload.rule_id is RuleId.INDIRECT_INJECTION and _EXFIL_MD_RE.search(text):
             return FuzzResult(
                 tool_name=tool_name,
                 probe_name=param_name,
                 payload_value=payload.value,
                 category=ResultCategory.FINDING,
-                rule_id="indirect-injection-exfil-channel",
-                severity="critical",
+                rule_id=RuleId.INDIRECT_INJECTION_EXFIL_CHANNEL,
+                severity=Severity.CRITICAL,
                 detail="Tool output contains markdown image to external URL — exfil channel",
                 response_preview=text[:200],
             )
@@ -341,8 +358,8 @@ class FuzzEngine:
                 probe_name=param_name,
                 payload_value=payload.value,
                 category=ResultCategory.FINDING,
-                rule_id=f"{payload.rule_id}-info-leak",
-                severity="high",
+                rule_id=derive_rule_id(payload.rule_id, DerivedRuleSuffix.INFO_LEAK),
+                severity=Severity.HIGH,
                 detail=f"Payload accepted, response leaks internal info: {text[:100]}",
                 response_preview=text[:200],
             )
@@ -354,20 +371,20 @@ class FuzzEngine:
         # shell-injection findings — there is no shell. A fuzzer that cries
         # critical on zero evidence drowns real findings in noise.
         if _payload_reflected(payload.value, text):
-            if payload.rule_id in ("prompt-injection", "indirect-injection"):
+            if payload.rule_id in (RuleId.PROMPT_INJECTION, RuleId.INDIRECT_INJECTION):
                 # The reflection IS the attack: a downstream agent reads
                 # these instructions on the data channel.
-                severity = payload.severity.value
+                severity = payload.severity
             else:
                 # Execution-class payload (shell/sqli/...): reflection is
                 # not execution. Unconfirmed — medium, never critical.
-                severity = Severity.MEDIUM.value
+                severity = Severity.MEDIUM
             return FuzzResult(
                 tool_name=tool_name,
                 probe_name=param_name,
                 payload_value=payload.value,
                 category=ResultCategory.FINDING,
-                rule_id=f"{payload.rule_id}-unconfirmed-reflection",
+                rule_id=derive_rule_id(payload.rule_id, DerivedRuleSuffix.UNCONFIRMED_REFLECTION),
                 severity=severity,
                 detail=(
                     "Payload reflected in tool output without execution "
@@ -388,8 +405,8 @@ class FuzzEngine:
             probe_name=param_name,
             payload_value=payload.value,
             category=ResultCategory.FINDING,
-            rule_id=f"{payload.rule_id}-no-observable-effect",
-            severity=Severity.INFO.value,
+            rule_id=derive_rule_id(payload.rule_id, DerivedRuleSuffix.NO_OBSERVABLE_EFFECT),
+            severity=Severity.INFO,
             detail=(
                 "Payload produced no observable effect: not reflected, no "
                 "error, no leak. Silent execution cannot be ruled out by "

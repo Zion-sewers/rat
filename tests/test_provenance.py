@@ -5,6 +5,7 @@ import json
 
 import pytest
 
+from mcp_guard.closed_types import RuleId
 from mcp_guard.fuzzer import FuzzResult, ResultCategory
 from mcp_guard.report import FuzzReport, scanner_version
 
@@ -15,7 +16,7 @@ def _result(tool="t", category=ResultCategory.FINDING, severity="high"):
         probe_name="p",
         payload_value="x",
         category=category,
-        rule_id="r",
+        rule_id=RuleId.SHELL_INJECTION,
         severity=severity,
     )
 

@@ -178,16 +178,28 @@ def test_classifier_mechanisms_described() -> None:
 
 
 def test_scanner_rule_ids_match_code() -> None:
-    """Every rule id emitted by Scanner must appear in the doc's rules table."""
+    """Every rule id emitted by Scanner must appear in the doc's rules table.
+
+    Scanner emits closed RuleId members, not string literals, so the
+    extraction resolves ``rule_id=RuleId.<MEMBER>`` through the enum.
+    A bare string literal would also be caught, so regressing to
+    literals cannot make this test vacuous.
+    """
+    from mcp_guard.closed_types import RuleId
+
     tree = ast.parse(_source("scanner.py"))
-    rule_ids = {
-        node.value.value
-        for node in ast.walk(tree)
-        if isinstance(node, ast.keyword)
-        and node.arg == "rule_id"
-        and isinstance(node.value, ast.Constant)
-        and isinstance(node.value.value, str)
-    }
+    rule_ids: set[str] = set()
+    for node in ast.walk(tree):
+        if not (isinstance(node, ast.keyword) and node.arg == "rule_id"):
+            continue
+        if isinstance(node.value, ast.Constant) and isinstance(node.value.value, str):
+            rule_ids.add(node.value.value)
+        elif (
+            isinstance(node.value, ast.Attribute)
+            and isinstance(node.value.value, ast.Name)
+            and node.value.value.id == "RuleId"
+        ):
+            rule_ids.add(RuleId[node.value.attr].value)
     assert rule_ids, "could not extract rule ids from scanner.py"
     doc = _doc()
     for rule_id in rule_ids:
