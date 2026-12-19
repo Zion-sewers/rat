@@ -57,11 +57,13 @@ def _subtract_payload_echo(payload_value: object, text_lower: str) -> str:
     and still count as leaks.
     """
     s = str(payload_value)
-    if len(s) < 6:
-        return text_lower
     forms = {s.lower(), s.strip("'\"").lower()}
+    # The length guard applies per form, not just to the raw payload:
+    # quote padding must not smuggle a 1-char core past it, or subtracting
+    # that core would erase letters from genuine leak keywords elsewhere
+    # in the response.
     for form in sorted(forms, key=len, reverse=True):
-        if form:
+        if len(form) >= 6:
             text_lower = text_lower.replace(form, " ")
     return text_lower
 
