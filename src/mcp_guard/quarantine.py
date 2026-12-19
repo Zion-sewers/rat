@@ -32,8 +32,8 @@ Boundaries, stated plainly:
   state keeps the suppression in force, emits no cleanup prompt,
   and blocks a green reading, because an unverified suppression is
   exactly the silent skip this lifecycle exists to prevent.
-- Streaks persist in a JSON file via ``load_streaks`` and
-  ``save_streaks``; the ``quarantine-audit`` CLI loads them before
+- Streaks persist in a JSON file via ``load_streak_entries`` and
+  ``save_streak_entries``; the ``quarantine-audit`` CLI loads them before
   the run and saves them after, and CI runs that CLI against the
   repo's ``quarantine.json`` records file on every change, so
   reconciliation happens in a real run, not only in tests. A caller
@@ -75,14 +75,15 @@ __all__ = [
     "CheckStatus",
     "GitHubTracker",
     "QuarantineRecord",
+    "StreakEntry",
     "SuiteReport",
     "load_quarantine_records",
-    "load_streaks",
+    "load_streak_entries",
     "main",
     "parse_quarantine_record",
     "run_quarantined_chaos_suite",
     "run_suite",
-    "save_streaks",
+    "save_streak_entries",
 ]
 
 
@@ -413,8 +414,9 @@ def run_suite(
             raise ValueError(f"quarantine names unknown check {candidate.check_id}")
         records[candidate.check_id] = candidate
     for check_id, streak in prior_streaks.items():
-        if check_id not in records:
-            raise ValueError(f"prior streak for non-quarantined check {check_id}")
+        # Streaks for checks no longer quarantined are pruned, not
+        # rejected: removing a record after a cleanup prompt is the
+        # normal end of the lifecycle and must not break the next run.
         if isinstance(streak, bool) or not isinstance(streak, int) or streak < 0:
             raise ValueError(f"prior streak for {check_id} must be a non-negative integer")
 
@@ -589,25 +591,55 @@ def load_quarantine_records(path: Path) -> tuple[QuarantineRecord, ...]:
     return tuple(records)
 
 
-def load_streaks(path: Path) -> dict[str, int]:
-    """Load persisted streaks; a missing file starts every count at 0."""
+@dataclass(frozen=True)
+class StreakEntry:
+    """Persisted sustained-pass streak, bound to its bug reference.
+
+    Binding matters: replacing a record with a new bug for the same
+    check must not inherit the old suppression's streak, so an entry
+    whose bug_ref differs from the current record is pruned at load.
+    """
+
+    streak: int
+    bug_ref: str
+
+    def __post_init__(self) -> None:
+        if isinstance(self.streak, bool) or not isinstance(self.streak, int):
+            raise ValueError("streak must be an integer")  # noqa: TRY004 - validation failures are ValueError by contract
+        if self.streak < 0:
+            raise ValueError("streak must be non-negative")
+        _require_text(self.bug_ref, "bug_ref")
+
+
+def load_streak_entries(path: Path) -> dict[str, StreakEntry]:
+    """Load persisted streak entries; a missing file starts at zero."""
     if not path.exists():
         return {}
     data: object = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(data, dict):
         raise ValueError("streaks file must hold a JSON object")  # noqa: TRY004 - parse failures are ValueError by contract
-    streaks: dict[str, int] = {}
-    for check_id, streak in data.items():
-        if isinstance(streak, bool) or not isinstance(streak, int) or streak < 0:
-            raise ValueError(f"streak for {check_id} must be a non-negative integer")
-        streaks[str(check_id)] = streak
-    return streaks
+    entries: dict[str, StreakEntry] = {}
+    for check_id, raw in data.items():
+        if not isinstance(raw, dict):
+            raise ValueError(f"streak entry for {check_id} must be an object")  # noqa: TRY004 - parse failures are ValueError by contract
+        streak = raw.get("streak")
+        bug_ref = raw.get("bug_ref")
+        if isinstance(streak, bool) or not isinstance(streak, int):
+            raise ValueError(f"streak for {check_id} must be an integer")  # noqa: TRY004 - parse failures are ValueError by contract
+        if not isinstance(bug_ref, str):
+            raise ValueError(f"bug_ref for {check_id} must be a string")  # noqa: TRY004 - parse failures are ValueError by contract
+        entries[str(check_id)] = StreakEntry(streak=streak, bug_ref=bug_ref)
+    return entries
 
 
-def save_streaks(path: Path, streaks: Mapping[str, int]) -> None:
-    """Persist streaks atomically: write beside, then replace."""
+def save_streak_entries(path: Path, entries: Mapping[str, StreakEntry]) -> None:
+    """Persist streak entries atomically: write beside, then replace."""
+    payload = {
+        check_id: {"streak": entry.streak, "bug_ref": entry.bug_ref}
+        for check_id, entry in entries.items()
+    }
     tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(dict(streaks), indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    tmp.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     tmp.replace(path)
 
 
@@ -646,7 +678,7 @@ def main(argv: Sequence[str]) -> int:
     streaks_path = Path(options["--streaks"])
     try:
         records = load_quarantine_records(records_path)
-        streaks = load_streaks(streaks_path)
+        entries = load_streak_entries(streaks_path)
     except (OSError, ValueError) as error:
         print(f"quarantine-audit input error: {error}", file=sys.stderr)
         return 2
@@ -655,6 +687,14 @@ def main(argv: Sequence[str]) -> int:
         tracker = GitHubTracker(None)
     else:
         tracker = _unknown_tracker
+    # An entry only counts for the record it was bound to: a new bug
+    # for the same check starts its sustained count from zero, and
+    # entries for removed records are pruned.
+    streaks = {
+        record.check_id: entries[record.check_id].streak
+        for record in records
+        if record.check_id in entries and entries[record.check_id].bug_ref == record.bug_ref
+    }
     try:
         report = run_quarantined_chaos_suite(
             build_default_scenarios(), records, tracker, streaks, None
@@ -662,13 +702,61 @@ def main(argv: Sequence[str]) -> int:
     except ValueError as error:
         print(f"quarantine-audit input error: {error}", file=sys.stderr)
         return 2
+    by_check = {record.check_id: record for record in records}
+    next_entries = {
+        check_id: StreakEntry(streak=streak, bug_ref=by_check[check_id].bug_ref)
+        for check_id, streak in report.next_streaks().items()
+    }
     try:
-        save_streaks(streaks_path, report.next_streaks())
+        save_streak_entries(streaks_path, next_entries)
     except OSError as error:
         print(f"quarantine-audit streak save error: {error}", file=sys.stderr)
         return 2
     print(json.dumps(report.to_dict(), indent=2, sort_keys=True))
+    _surface_prompts(report)
     return 0 if report.is_green else 1
+
+
+def _surface_prompts(report: SuiteReport) -> None:
+    """Deliver cleanup and removal prompts where owners will see them.
+
+    In GitHub Actions each prompt becomes a warning annotation on
+    the run and a line in the job summary, naming check, owner, and
+    bug ref. Outside Actions the prompts print to stderr, so a
+    local run cannot bury them in the JSON report either.
+    """
+    lines: list[str] = []
+    for result in report.results:
+        if result.cleanup_prompt and result.quarantine is not None:
+            lines.append(
+                f"quarantine cleanup prompt: {result.check_id} passed "
+                f"{result.streak_after} consecutive runs; owner "
+                f"{result.quarantine.owner}, bug {result.quarantine.bug_ref}; "
+                "remove the quarantine record or close the bug"
+            )
+        if result.lifted and result.quarantine is not None:
+            lines.append(
+                f"quarantine lifted: {result.check_id} bug "
+                f"{result.quarantine.bug_ref} is closed; owner "
+                f"{result.quarantine.owner}, remove the quarantine record"
+            )
+    if not lines:
+        return
+    in_actions = os.environ.get("GITHUB_ACTIONS") == "true"
+    for line in lines:
+        if in_actions:
+            print(f"::warning title=quarantine::{line}", file=sys.stderr)
+        else:
+            print(line, file=sys.stderr)
+    summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+    if in_actions and summary_path:
+        try:
+            with open(summary_path, "a", encoding="utf-8") as summary:
+                summary.write("## Quarantine prompts\n\n")
+                for line in lines:
+                    summary.write(f"- {line}\n")
+        except OSError:
+            pass
 
 
 def _unknown_tracker(bug_ref: str) -> BugState:
