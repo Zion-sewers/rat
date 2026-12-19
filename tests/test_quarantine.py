@@ -244,14 +244,16 @@ class TestQuarantineAdversarial:
                 {},
             )
 
-    def test_stale_streak_state_rejected(self) -> None:
-        with pytest.raises(ValueError, match="non-quarantined"):
-            run_suite(
-                {"guard-check": lambda: True},
-                (_record(),),
-                _tracker(BugState.OPEN),
-                {"ghost": 1},
-            )
+    def test_stale_streak_state_pruned_not_rejected(self) -> None:
+        # Removing a record after a cleanup prompt is the normal end
+        # of the lifecycle; its leftover streak must not break runs.
+        report = run_suite(
+            {"guard-check": lambda: True},
+            (_record(),),
+            _tracker(BugState.OPEN),
+            {"ghost": 1},
+        )
+        assert report.next_streaks() == {"guard-check": 1}
         with pytest.raises(ValueError, match="non-negative"):
             run_suite(
                 {"guard-check": lambda: True},
@@ -383,15 +385,23 @@ class TestQuarantineWiring:
             run_suite({"a": True}, (), _tracker(BugState.OPEN), {})  # type: ignore[dict-item]
 
     def test_streak_persistence_round_trip(self, tmp_path) -> None:  # type: ignore[no-untyped-def]
-        from mcp_guard.quarantine import load_streaks, save_streaks
+        from mcp_guard.quarantine import (
+            StreakEntry,
+            load_streak_entries,
+            save_streak_entries,
+        )
 
         path = tmp_path / "streaks.json"
-        assert load_streaks(path) == {}
-        save_streaks(path, {"guard-check": 2})
-        assert load_streaks(path) == {"guard-check": 2}
-        path.write_text('{"guard-check": -1}', encoding="utf-8")
+        assert load_streak_entries(path) == {}
+        entry = StreakEntry(streak=2, bug_ref="Zion-sewers/rat#999")
+        save_streak_entries(path, {"guard-check": entry})
+        assert load_streak_entries(path) == {"guard-check": entry}
+        path.write_text(
+            '{"guard-check": {"streak": -1, "bug_ref": "o/r#1"}}',
+            encoding="utf-8",
+        )
         with pytest.raises(ValueError, match="non-negative"):
-            load_streaks(path)
+            load_streak_entries(path)
 
     def test_main_runs_chaos_battery_and_persists_streaks(self, tmp_path, capsys) -> None:  # type: ignore[no-untyped-def]
         import json
@@ -421,7 +431,9 @@ class TestQuarantineWiring:
         report = json.loads(capsys.readouterr().out)
         assert report["quarantined"] == 1
         assert report["tracker_unknown"] == 1
-        assert json.loads(streaks.read_text(encoding="utf-8")) == {target: 1}
+        assert json.loads(streaks.read_text(encoding="utf-8")) == {
+            target: {"streak": 1, "bug_ref": "Zion-sewers/rat#999"}
+        }
 
     def test_main_empty_records_is_green(self, tmp_path, capsys) -> None:  # type: ignore[no-untyped-def]
         import json
@@ -462,3 +474,40 @@ class TestQuarantineWiring:
             )
             == 2
         )
+
+
+class TestQuarantineLifecycleClosure:
+    def test_new_bug_for_same_check_does_not_inherit_streak(self, tmp_path, capsys) -> None:  # type: ignore[no-untyped-def]
+        import json
+
+        from mcp_guard.quarantine import main
+
+        target = build_default_scenarios()[0].scenario_id
+        records = tmp_path / "quarantine.json"
+        streaks = tmp_path / "streaks.json"
+        streaks.write_text(
+            json.dumps({target: {"streak": 9, "bug_ref": "o/old#1"}}),
+            encoding="utf-8",
+        )
+        records.write_text(
+            json.dumps([_record(check_id=target, threshold=3).to_record()]),
+            encoding="utf-8",
+        )
+        code = main(["--records", str(records), "--streaks", str(streaks), "--tracker", "none"])
+        assert code == 1  # unknown tracker, not green
+        saved = json.loads(streaks.read_text(encoding="utf-8"))
+        assert saved[target]["streak"] == 1  # restarted, not inherited 9 + 1
+
+    def test_cleanup_prompt_surfaced_to_stderr(self, capsys) -> None:  # type: ignore[no-untyped-def]
+        from mcp_guard.quarantine import _surface_prompts
+
+        report = run_suite(
+            {"guard-check": lambda: True, "active": lambda: True},
+            (_record(threshold=1),),
+            _tracker(BugState.OPEN),
+            {},
+        )
+        _surface_prompts(report)
+        err = capsys.readouterr().err
+        assert "quarantine cleanup prompt: guard-check" in err
+        assert "office:platform" in err
