@@ -1,0 +1,16 @@
+[package]
+name = "chaos-mitm"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+description = "Deterministic MCP chaos MITM provider: fault injection plus flight recorder over stdio JSON-RPC"
+license = "MIT"
+
+[dependencies]
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+
+[lints.clippy]
+all = "warn"
+pedantic = "warn"

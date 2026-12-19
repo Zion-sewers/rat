@@ -24,8 +24,8 @@ BANNED_PATTERNS = [
     r"lying for money",
 ]
 
-SCANNED_SUFFIXES = {".py", ".md", ".yaml", ".yml", ".json", ".toml", ".html"}
-SKIPPED_DIRS = {".git", "__pycache__", ".venv", "node_modules"}
+SCANNED_SUFFIXES = {".py", ".md", ".yaml", ".yml", ".json", ".toml", ".html", ".rs"}
+SKIPPED_DIRS = {".git", "__pycache__", ".venv", "node_modules", "target"}
 # This lint file names the banned terms by design; it is the enforcement
 # mechanism, not a domain fixture.
 SELF = Path(__file__).resolve()

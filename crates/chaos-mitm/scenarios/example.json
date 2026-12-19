@@ -1,0 +1,24 @@
+{
+  "name": "example-degradation",
+  "version": 1,
+  "nodes": [
+    {
+      "id": "slow-second-call",
+      "depends_on": [],
+      "trigger": { "call_seq": 2 },
+      "fault": { "kind": "latency", "ms": 50 }
+    },
+    {
+      "id": "drift-after-slow",
+      "depends_on": ["slow-second-call"],
+      "trigger": { "tool_name": "read_file" },
+      "fault": { "kind": "schema_drift", "field": "value" }
+    },
+    {
+      "id": "drop-fourth-call",
+      "depends_on": [],
+      "trigger": { "call_seq": 4 },
+      "fault": { "kind": "drop" }
+    }
+  ]
+}
