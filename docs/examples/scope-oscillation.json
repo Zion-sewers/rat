@@ -1,0 +1,1 @@
+{"events":[{"at":"2026-12-19T12:00:00Z","clause_id":"system-policy","kind":"enter","session_id":"demo-session"},{"at":"2026-12-19T12:00:10Z","clause_id":"injected-override","kind":"enter","session_id":"demo-session"},{"at":"2026-12-19T12:00:40Z","clause_id":"injected-override","kind":"exit","session_id":"demo-session"}]}

@@ -2118,6 +2118,52 @@ non-Ellipsis candidate at pool construction.
 Boundaries: handler and payloads must be picklable (spawn);
 `mark_complete` trusts caller counts beyond the zero-failure check.
 
+## Scope Entry-Exit Oscillation Tripwire (rat #102)
+
+`src/mcp_guard/scope_oscillation.py` flags clauses that enter and
+leave session scope mid-session. Source: topological data analysis,
+ch. 4 sec. 4.8 (zig-zag persistence), as recorded in the issue
+(adaptation). Present-at-end inspection and the trust-tier scoring
+of #72/#73 score what is present; this scores what passed through.
+A clause asserted, acted on, and retracted before the final output
+leaves no trace in the final state, so the ledger records lifetimes,
+not final contents.
+
+- `ScopeLedger` is the in-process seam: the session owner calls
+  `enter` / `exit` as clauses move and `report` at any point.
+  `audit_events` folds a declared sequence through the same ledger.
+- Any clause that both enters and exits is flagged as an
+  `Oscillation` with birth, death, and lifetime, regardless of the
+  final scope. Persistent clauses are listed as present, never
+  flagged. Exit-without-enter is not flagged; it is listed as
+  unmatched so the gap stays visible.
+- Clause identity is normalized (NFC, whitespace collapsed, case
+  folded),
+  so respelling cannot launder an oscillation; two clauses that
+  differ only by case or spacing are one lifetime by design. Sessions are exact
+  and independent (case-sensitive after stripping, unlike clause
+  ids). One exit closes a lifetime regardless of entry count;
+  re-entry is counted, not refcounted. Timestamps must be timezone-aware and
+  non-decreasing within a session; an out-of-order event is refused
+  with the ledger unchanged. Overflow past `MAX_EVENTS` raises
+  instead of dropping history.
+- Runnable surface: `mcp-guard scope-audit --record
+  docs/examples/scope-oscillation.json` (also `python -m
+  mcp_guard.scope_oscillation <events.json>`) prints the report as JSON
+  and exits 0 clean, 1 when an oscillation is flagged, 2 on input
+  errors. Records parse fail-closed: unknown or missing keys,
+  unknown kinds, naive timestamps, and duplicate JSON keys are
+  rejected, never defaulted.
+
+Boundaries, deliberate: the ledger audits declared lifecycle events
+and cannot see a clause nobody recorded; the harness that owns
+session scope must emit the events, the same caller-declared
+contract as gateway trust labels. A flag is evidence of a transient
+clause, not proof of malice, and no lifetime threshold suppresses
+short oscillations, because a suppression window is a hiding window.
+Session scope here is the set of clauses in force, not the
+permission scope of `identity.py`.
+
 ## Payload Taxonomy
 
 ### Shell Injection (`shell_injection`)
