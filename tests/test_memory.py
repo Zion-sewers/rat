@@ -1101,3 +1101,29 @@ class TestCrossUserAggregate:
             CrossUserAggregate(status=AggregateStatus.RELEASED, contributor_count=4, quorum=5)
         with pytest.raises(ValueError):
             CrossUserAggregate(status=AggregateStatus.RELEASED, contributor_count=None, quorum=5)
+
+
+class TestReviewFixes:
+    """Convergent findings from the isolated critique round on PR #203."""
+
+    def test_quorum_below_floor_unrepresentable(self) -> None:
+        with pytest.raises(ValueError):
+            CrossUserAggregate(status=AggregateStatus.RELEASED, contributor_count=2, quorum=2)
+        with pytest.raises(ValueError):
+            CrossUserAggregate(status=AggregateStatus.RELEASED, contributor_count=4, quorum=4)
+
+    def test_missing_scope_not_masked_by_malformed_arguments(self) -> None:
+        service = _service(IdentityVault())
+        with pytest.raises(TenantScopeError):
+            service.cross_user_aggregate(None, "profile", "")  # type: ignore[arg-type]
+        with pytest.raises(TenantScopeError):
+            service.cross_user_aggregate(USER, MemoryKind.PROFILE, "  ")  # type: ignore[arg-type]
+
+    def test_audit_event_fields_tied_to_kind(self) -> None:
+        key = _key()
+        with pytest.raises(ValueError):
+            AuditEvent(kind="aggregate_released", namespace_key=key, provenance=Provenance.TRUSTED)
+        with pytest.raises(ValueError):
+            AuditEvent(kind="write_accepted", namespace_key=key)
+        with pytest.raises(ValueError):
+            AuditEvent(kind="write_refused", namespace_key=key, provenance=Provenance.UNTRUSTED)
