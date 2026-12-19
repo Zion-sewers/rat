@@ -25,8 +25,8 @@ Two runnable surfaces, one ledger:
   calls ``enter`` / ``exit`` (or ``record``) as clauses move, then
   ``report`` at any point. ``audit_events`` folds a declared event
   sequence through the same ledger.
-- Command line: ``python -m mcp_guard.scope_oscillation
-  <events.json>`` reads ``{"events": [...]}`` (see
+- Command line: ``mcp-guard scope-audit --record <events.json>``
+  (also ``python -m mcp_guard.scope_oscillation <events.json>``) reads ``{"events": [...]}`` (see
   ``docs/examples/scope-oscillation.json``), prints the report as
   JSON, and exits 0 when no oscillation is flagged, 1 when at least
   one is, and 2 on input errors. That is the CI/operator gate over a
@@ -251,6 +251,11 @@ class OscillationReport:
         )
         if accounted != self.event_count:
             raise ValueError("event_count must reconcile with the listed units")
+        sessions = {item.session_id for item in self.oscillations}
+        sessions.update(item.session_id for item in self.present_at_end)
+        sessions.update(item.session_id for item in self.unmatched_exits)
+        if len(sessions) != self.session_count:
+            raise ValueError("session_count must reconcile with the listed units")
 
     @property
     def flagged(self) -> bool:

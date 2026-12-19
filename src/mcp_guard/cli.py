@@ -71,6 +71,7 @@ from .problem import make_problem
 from .report import FuzzReport
 from .safety_outcomes import GatePolicy, evaluate_safety, parse_case_record
 from .scanner import Scanner
+from .scope_oscillation import main as scope_oscillation_main
 from .transport import JsonDict, StdioTransport
 from .trust_scanner import (
     DEFAULT_RULES,
@@ -570,6 +571,22 @@ def build_parser() -> argparse.ArgumentParser:
         "unpinned, digest still recorded in the report)",
     )
 
+    scope_parser = sub.add_parser(
+        "scope-audit",
+        help="Audit a session-scope clause event log for oscillations",
+        description="Read one session-scope event log (JSON) and print "
+        "the oscillation report (rat #102): clauses that entered and "
+        "left session scope mid-session, flagged with birth and death "
+        "regardless of the final scope contents. Exits 1 when an "
+        "oscillation is flagged, 2 on input errors. An example log "
+        "ships at docs/examples/scope-oscillation.json.",
+    )
+    scope_parser.add_argument(
+        "--record",
+        required=True,
+        help="JSON event log file: {events: [{session_id, clause_id, kind, at}]}",
+    )
+
     return parser
 
 
@@ -600,6 +617,8 @@ def main(argv: list[str] | None = None) -> None:
         _run_embedded_eval(args)
     elif args.command == "cross-modality-eval":
         _run_cross_modality_eval(args)
+    elif args.command == "scope-audit":
+        sys.exit(scope_oscillation_main([args.record]))
     else:
         parser.print_help()
 

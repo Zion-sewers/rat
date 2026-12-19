@@ -2138,13 +2138,15 @@ not final contents.
   flagged. Exit-without-enter is not flagged; it is listed as
   unmatched so the gap stays visible.
 - Clause identity is normalized (whitespace collapsed, case folded),
-  so respelling cannot launder an oscillation. Sessions are exact
+  so respelling cannot launder an oscillation; two clauses that
+  differ only by case or spacing are one lifetime by design. Sessions are exact
   and independent. Timestamps must be timezone-aware and
   non-decreasing within a session; an out-of-order event is refused
   with the ledger unchanged. Overflow past `MAX_EVENTS` raises
   instead of dropping history.
-- Runnable surface: `python -m mcp_guard.scope_oscillation
-  docs/examples/scope-oscillation.json` prints the report as JSON
+- Runnable surface: `mcp-guard scope-audit --record
+  docs/examples/scope-oscillation.json` (also `python -m
+  mcp_guard.scope_oscillation <events.json>`) prints the report as JSON
   and exits 0 clean, 1 when an oscillation is flagged, 2 on input
   errors. Records parse fail-closed: unknown or missing keys,
   unknown kinds, naive timestamps, and duplicate JSON keys are

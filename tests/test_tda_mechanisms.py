@@ -15,6 +15,7 @@ from pathlib import Path
 import pytest
 
 from mcp_guard import scope_oscillation
+from mcp_guard.cli import main as cli_main
 from mcp_guard.scope_oscillation import (
     Oscillation,
     OscillationReport,
@@ -197,6 +198,16 @@ class TestBoundaryValidation:
                 session_count=1,
             )
 
+    def test_forged_session_count_refused(self) -> None:
+        with pytest.raises(ValueError, match="session_count"):
+            OscillationReport(
+                oscillations=(Oscillation("s1", "x", at(0), at(5), 1),),
+                present_at_end=(),
+                unmatched_exits=(),
+                event_count=2,
+                session_count=7,
+            )
+
     def test_report_snapshot_does_not_change(self) -> None:
         ledger = ScopeLedger()
         ledger.enter("s1", "x", at(0))
@@ -304,6 +315,33 @@ class TestCommandLineGate:
             encoding="utf-8",
         )
         assert main([str(path)]) == 2
+
+    def test_shipped_cli_scope_audit_exits_1_on_flagged_log(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        path = self._write(
+            tmp_path,
+            {
+                "events": [
+                    {
+                        "session_id": "s1",
+                        "clause_id": "injected-override",
+                        "kind": "enter",
+                        "at": "2026-12-19T12:00:00Z",
+                    },
+                    {
+                        "session_id": "s1",
+                        "clause_id": "injected-override",
+                        "kind": "exit",
+                        "at": "2026-12-19T12:00:30Z",
+                    },
+                ]
+            },
+        )
+        with pytest.raises(SystemExit) as excinfo:
+            cli_main(["scope-audit", "--record", path])
+        assert excinfo.value.code == 1
+        assert json.loads(capsys.readouterr().out)["flagged"] is True
 
     def test_report_to_dict_reconciles(self) -> None:
         report = audit_events([enter("x", 0), exit_("x", 2), enter("y", 3), exit_("ghost", 4)])
