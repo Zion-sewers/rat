@@ -259,22 +259,14 @@ class GuardWorkerPool(Generic[PayloadT, ResultT]):
                 self._malformed_results += 1
                 continue
             seq, ok, payload = item
-            if (
-                isinstance(seq, bool)
-                or not isinstance(seq, int)
-                or not isinstance(ok, bool)
-            ):
+            if isinstance(seq, bool) or not isinstance(seq, int) or not isinstance(ok, bool):
                 self._malformed_results += 1
                 continue
             if ok:
                 value: ResultT = payload
-                self._results[seq] = WorkerResult(
-                    seq=seq, ok=True, value=value, error=None
-                )
+                self._results[seq] = WorkerResult(seq=seq, ok=True, value=value, error=None)
             else:
-                self._results[seq] = WorkerResult(
-                    seq=seq, ok=False, value=None, error=str(payload)
-                )
+                self._results[seq] = WorkerResult(seq=seq, ok=False, value=None, error=str(payload))
 
     def submit(self, payload: PayloadT) -> int:
         """Queue one item; returns its sequence number."""
@@ -426,9 +418,7 @@ class ScanStateStore:
         self._write(record)
         return record
 
-    def mark_complete(
-        self, *, scan_id: str, completed_items: int, failed_items: int
-    ) -> ScanRecord:
+    def mark_complete(self, *, scan_id: str, completed_items: int, failed_items: int) -> ScanRecord:
         """The only path to complete. Any failure refuses completion."""
         current = self.read()
         if current.scan_id != _require_scan_id(scan_id):
@@ -455,9 +445,7 @@ class ScanStateStore:
             raw = self._path.read_text(encoding="utf-8")
             parsed: object = json.loads(raw)
         except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
-            raise ScanStateError(
-                f"scan state unreadable: {type(exc).__name__}"
-            ) from exc
+            raise ScanStateError(f"scan state unreadable: {type(exc).__name__}") from exc
         if not isinstance(parsed, dict) or set(parsed) != _STATE_KEYS:
             raise ScanStateError("scan state record has foreign shape")
         scan_id = parsed["scan_id"]

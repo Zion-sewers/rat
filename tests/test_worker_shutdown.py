@@ -118,9 +118,7 @@ def test_ellipsis_payload_is_data_not_a_shutdown_signal() -> None:
 
 
 def test_handler_failure_is_recorded_and_pool_still_drains() -> None:
-    pool: GuardWorkerPool[int, int] = GuardWorkerPool(
-        workers=2, handler=_explode_on_three
-    )
+    pool: GuardWorkerPool[int, int] = GuardWorkerPool(workers=2, handler=_explode_on_three)
     for value in range(5):
         pool.submit(value)
     report = pool.shutdown(timeout_seconds=30.0)
