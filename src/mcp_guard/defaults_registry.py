@@ -315,7 +315,7 @@ DEFAULTS: list[Default] = [
     Default(
         id="payloads:generate_type_confusion:param:param_type",
         kind="param-default",
-        value="'string'",
+        value="SchemaType.STRING",
         rationale=(
             "MCP schemas overwhelmingly use string params; the default "
             "targets the common case, callers override per schema."

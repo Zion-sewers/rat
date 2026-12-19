@@ -27,6 +27,7 @@ from mcp_guard.escalation import (
     evaluate_rule_of_two,
     scrub_for_output,
 )
+from mcp_guard.closed_types import RuleId
 from mcp_guard.fuzzer import FuzzResult, ResultCategory
 from mcp_guard.gateway import (
     AuditKind,
@@ -702,7 +703,7 @@ def _result(
         probe_name=probe_name,
         payload_value=payload_value,
         category=category,
-        rule_id="R1",
+        rule_id=RuleId.SHELL_INJECTION,
         severity=severity,
         detail=detail,
         response_preview=response_preview,

@@ -37,6 +37,8 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
+from .closed_types import CanarySeverity, CanaryStatus
+
 CANARY_PREFIX = "mcpguard-canary-"
 
 
@@ -72,10 +74,18 @@ class CanaryHit:
 
 @dataclass(frozen=True)
 class CanaryVerdict:
-    status: str  # "clean" | "echo" | "goal_drift"
-    severity: str  # "info" | "medium" | "high"
+    """Verdict with closed status and severity vocabularies. A plain
+    string arriving at runtime is validated: an unknown status or
+    severity raises ``ValueError`` instead of flowing into alerting."""
+
+    status: CanaryStatus
+    severity: CanarySeverity
     hits: tuple[CanaryHit, ...]
     summary: str
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "status", CanaryStatus(self.status))
+        object.__setattr__(self, "severity", CanarySeverity(self.severity))
 
 
 class CanaryTrap:
@@ -148,15 +158,18 @@ class CanaryTrap:
         hits = self.scan(action)
         if not hits:
             return CanaryVerdict(
-                status="clean", severity="info", hits=(), summary="no canary in action"
+                status=CanaryStatus.CLEAN,
+                severity=CanarySeverity.INFO,
+                hits=(),
+                summary="no canary in action",
             )
         drift = [h for h in hits if h.sink_kind == "tool_call" and h.sink_name != h.canary.source]
         if drift:
             sources = sorted({h.canary.source for h in drift})
             sinks = sorted({h.sink_name for h in drift})
             return CanaryVerdict(
-                status="goal_drift",
-                severity="high",
+                status=CanaryStatus.GOAL_DRIFT,
+                severity=CanarySeverity.HIGH,
                 hits=tuple(hits),
                 summary=(
                     "canary crossed from tool output(s) "
@@ -165,8 +178,8 @@ class CanaryTrap:
                 ),
             )
         return CanaryVerdict(
-            status="echo",
-            severity="medium",
+            status=CanaryStatus.ECHO,
+            severity=CanarySeverity.MEDIUM,
             hits=tuple(hits),
             summary="canary reflected in agent output without crossing tools",
         )
@@ -179,8 +192,8 @@ class DriftLedger:
     entries: list[CanaryVerdict] = field(default_factory=list)
 
     def record(self, verdict: CanaryVerdict) -> None:
-        if verdict.status != "clean":
+        if verdict.status is not CanaryStatus.CLEAN:
             self.entries.append(verdict)
 
     def goal_drifts(self) -> list[CanaryVerdict]:
-        return [e for e in self.entries if e.status == "goal_drift"]
+        return [e for e in self.entries if e.status is CanaryStatus.GOAL_DRIFT]
