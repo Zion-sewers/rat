@@ -18,6 +18,7 @@ from .closed_types import (
 )
 from .delivery import DeliveryEvidence, DeliveryStatus, verify_delivery, verify_send
 from .payloads import INDIRECT_CANARY, Payload, generate_all_for_param
+from .transport import ProtocolDesyncError
 
 # Markdown image pointing at an external URL inside a tool *output*: the
 # exfiltration channel of the EchoLeak (CVE-2025-32711) pattern.
@@ -315,6 +316,23 @@ class FuzzEngine:
                 delivery_detail=send.detail,
                 request_id=send.request_id,
             )
+        except ProtocolDesyncError as exc:
+            # The stream desynchronised (rat#134): a frame arrived that
+            # cannot be attributed to this probe (wrong/stale response id,
+            # or a server-initiated request). That is not a crash and not
+            # a pass: the probe is INCONCLUSIVE. Latch and halt, like the
+            # timeout path (rat#132): once correlation is lost, no later
+            # frame can be trusted to belong to its probe either, so
+            # firing on would only manufacture unattributable verdicts.
+            self._transport_failure = f"protocol desync: {exc}"
+            envelope, response_id, _ = self._flight_recorder()
+            evidence = DeliveryEvidence(
+                status=DeliveryStatus.UNKNOWN,
+                request_id=envelope["id"] if envelope is not None and "id" in envelope else None,
+                response_id=response_id,
+                detail=(f"{exc}; campaign halted, remaining payloads not fired"),
+            )
+            return self._inconclusive(tool_name, param_name, payload, evidence)
         except ConnectionError:
             # The server died. Confirm the fault actually went out first:
             # a payload written before the death is a genuine CRASH; a

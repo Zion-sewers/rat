@@ -155,7 +155,7 @@ def test_mode5_unknown_protocol_fields_degrade_gracefully() -> None:
         }
     )
     t, _ = _transport_with_stdout(response + "\n")
-    result = t._read_response()
+    result = t._read_response(1)
     assert result == {"ok": True, "futureUnknownField": [1, 2, 3]}
 
 

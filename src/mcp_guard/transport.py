@@ -6,8 +6,22 @@ import json
 import queue
 import subprocess  # nosec B404 - stdio subprocess spawning is the transport's entire purpose
 import threading
+import time
 from types import TracebackType
 from typing import IO, Any, Self, cast
+
+
+class ProtocolDesyncError(ConnectionError):
+    """The frame stream no longer correlates with the in-flight request.
+
+    Raised when a response id does not match the request id or a
+    server-initiated request frame arrives where a response was due
+    (rat#134). A ConnectionError subclass so existing transport-failure
+    handlers keep working, but typed so the fuzzer can tell "the stream
+    desynchronised, no verdict is attributable" (INCONCLUSIVE) apart
+    from "the server died handling the payload" (CRASH).
+    """
+
 
 JsonDict = dict[str, Any]
 """A JSON-RPC message or result object. Values are dynamically shaped per
@@ -88,8 +102,10 @@ class StdioTransport:
         Deliberate semantic (not just a typing cleanup): unlike the old
         asserts, this also requires the server to be *alive*. A terminated
         server may still have buffered stdout, but that output is
-        untrustworthy (it may answer an earlier request — response ids are
-        not matched), so we fail loudly instead of returning it.
+        untrustworthy (it may answer an earlier request), so we fail loudly
+        instead of returning it. Response ids are matched in
+        ``_read_response`` (rat#134); this check is the earlier, coarser
+        gate.
         """
         proc = self._proc
         if proc is None or not self.is_alive:
@@ -121,7 +137,7 @@ class StdioTransport:
         self._last_request = request
         self._last_response_id = None
 
-        return self._read_response()
+        return self._read_response(self._request_id)
 
     def _notify(self, method: str, params: JsonDict | None = None) -> None:
         stdin, _ = self._require_streams()
@@ -137,58 +153,102 @@ class StdioTransport:
         stdin.write(line)
         stdin.flush()
 
-    def _read_response(self) -> JsonDict:
+    def _read_response(self, expected_id: int) -> JsonDict:
+        """Read frames until the response to ``expected_id`` arrives.
+
+        rat#134: a frame is the in-flight response only if it carries no
+        ``method`` and its ``id`` is exactly ``expected_id`` (an int;
+        ``True``, ``1.0`` and ``"1"`` are not the id ``1``). Notification
+        frames (``method`` without ``id``) are drained, not treated as
+        protocol violations: a chatty server must not poison the stream
+        or get the in-flight probe scored as a crash. A server-initiated
+        request (``method`` with ``id``) is never the response, even when
+        its id collides with ours, and this client cannot answer it, so
+        it fails closed. Any other id (stale, shifted, missing, null)
+        means the stream is desynchronised and every later classification
+        would be attributed to the wrong probe: fail closed instead of
+        returning a result that belongs to another request.
+
+        The timeout is one total deadline for the whole read, not a
+        per-frame budget: an endless drip of notifications cannot extend
+        it. On expiry the server is killed, as before, because a late
+        frame would desynchronise the next read.
+        """
         _, stdout = self._require_streams()
+        deadline = time.monotonic() + self._timeout
 
-        q: queue.Queue[str | None] = queue.Queue()
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                if self._proc and self._proc.poll() is None:
+                    self._proc.kill()
+                raise TimeoutError(f"No response from server within {self._timeout}s timeout")
 
-        def _read_line() -> None:
+            q: queue.Queue[str | None] = queue.Queue()
+
+            def _read_line(q: queue.Queue[str | None], stdout: IO[str]) -> None:
+                try:
+                    q.put(stdout.readline())
+                except (OSError, ValueError):  # stream closed/torn down mid-read
+                    q.put(None)
+
+            thread = threading.Thread(target=_read_line, args=(q, stdout), daemon=True)
+            thread.start()
+            thread.join(timeout=remaining)
+
+            if thread.is_alive():
+                if self._proc and self._proc.poll() is None:
+                    self._proc.kill()
+                raise TimeoutError(f"No response from server within {self._timeout}s timeout")
+
+            response_line = q.get()
+            if not response_line:
+                raise ConnectionError("Server closed connection")
             try:
-                q.put(stdout.readline())
-            except (OSError, ValueError):  # stream closed/torn down mid-read
-                q.put(None)
-
-        thread = threading.Thread(target=_read_line, daemon=True)
-        thread.start()
-        thread.join(timeout=self._timeout)
-
-        if thread.is_alive():
-            if self._proc and self._proc.poll() is None:
-                self._proc.kill()
-            raise TimeoutError(f"No response from server within {self._timeout}s timeout")
-
-        response_line = q.get()
-        if not response_line:
-            raise ConnectionError("Server closed connection")
-        try:
-            response: JsonDict = json.loads(response_line)
-        except json.JSONDecodeError:
-            raise ConnectionError("Invalid JSON response from server")
-        # A bare JSON value (a string, number, list, null) is not a
-        # response object: fail closed here, or the `.get("id")` below
-        # dies with AttributeError outside every caller's except tuple.
-        if not isinstance(response, dict):
-            raise ConnectionError("Invalid JSON response from server")
-        # Record the response id before any validation raises: the fuzzer's
-        # delivery check needs the id even when the response is malformed in
-        # other ways. A response without an id leaves the id as None.
-        self._last_response_id = response.get("id")
-        if "method" in response and "id" not in response:
-            raise ConnectionError("Invalid JSON response from server")
-        if "error" in response:
-            raise RuntimeError(f"MCP error: {response['error']}")
-        result = response.get("result", {})
-        if not isinstance(result, dict):
-            # A bare JSON value (string, number, list, null) is not a
-            # result object: fail closed here, at the one chokepoint every
-            # method's result flows through, or the non-dict result reaches
-            # a consumer's `.get` outside every caller's except tuple (the
-            # fuzzer's _classify_response died with AttributeError on a
-            # tools/call string result). Same fail-closed class as a
-            # malformed envelope. The per-method guards in list_tools /
-            # list_resources / list_prompts stay as defence-in-depth.
-            raise ConnectionError("Server returned a malformed response: 'result' is not an object")
-        return cast("JsonDict", result)
+                response: JsonDict = json.loads(response_line)
+            except json.JSONDecodeError:
+                raise ConnectionError("Invalid JSON response from server")
+            # A bare JSON value (a string, number, list, null) is not a
+            # response object: fail closed here, or the `.get("id")` below
+            # dies with AttributeError outside every caller's except tuple.
+            if not isinstance(response, dict):
+                raise ConnectionError("Invalid JSON response from server")
+            if "method" in response and "id" not in response:
+                # Unsolicited notification: drain it and keep waiting for
+                # the in-flight response under the same deadline. It must
+                # not touch the flight recorder: it is not a response.
+                continue
+            # Record the response id before any validation raises: the
+            # fuzzer's delivery check needs the id even when the response
+            # is malformed in other ways. A response without an id leaves
+            # the id as None.
+            self._last_response_id = response.get("id")
+            if "method" in response:
+                raise ProtocolDesyncError(
+                    "Server sent an unexpected request frame while a response was in flight"
+                )
+            response_id = response.get("id")
+            if type(response_id) is not int or response_id != expected_id:
+                raise ProtocolDesyncError(
+                    f"Response id mismatch: expected {expected_id}, got {response_id!r}"
+                )
+            if "error" in response:
+                raise RuntimeError(f"MCP error: {response['error']}")
+            result = response.get("result", {})
+            if not isinstance(result, dict):
+                # A bare JSON value (string, number, list, null) is not a
+                # result object: fail closed here, at the one chokepoint
+                # every method's result flows through, or the non-dict
+                # result reaches a consumer's `.get` outside every
+                # caller's except tuple (the fuzzer's _classify_response
+                # died with AttributeError on a tools/call string result).
+                # Same fail-closed class as a malformed envelope. The
+                # per-method guards in list_tools / list_resources /
+                # list_prompts stay as defence-in-depth.
+                raise ConnectionError(
+                    "Server returned a malformed response: 'result' is not an object"
+                )
+            return cast("JsonDict", result)
 
     def _initialize(self) -> JsonDict:
         result = self._send(
