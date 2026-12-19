@@ -774,7 +774,7 @@ def test_sarif_inconclusive_results_carry_rule_id() -> None:
     sarif_results = json.loads(buf.getvalue())["runs"][0]["results"]
     assert len(sarif_results) == 1
     assert sarif_results[0]["ruleId"] == "fault-delivery-unconfirmed"
-    assert sarif_results[0]["message"]["text"].startswith("r: ")
+    assert sarif_results[0]["message"]["text"].startswith("shell-injection: ")
 
 
 def test_override_note_prints_only_where_t2_was_suppressed() -> None:
