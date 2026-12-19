@@ -56,12 +56,12 @@ from typing import Any
 import pytest
 
 from mcp_guard.cli import main
+from mcp_guard.closed_types import RuleId
 from mcp_guard.delivery import (
     DeliveryStatus,
     verify_delivery,
     verify_send,
 )
-from mcp_guard.closed_types import RuleId
 from mcp_guard.fuzzer import FuzzEngine, FuzzResult, ResultCategory
 from mcp_guard.report import FuzzReport, twyman_audit
 
