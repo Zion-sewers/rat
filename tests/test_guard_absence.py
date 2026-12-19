@@ -29,9 +29,7 @@ from mcp_guard.guard_absence import (
 )
 
 
-def _bypass_observation(
-    kind: AbsenceKind, attempted: int, absent: int
-) -> WindowObservation:
+def _bypass_observation(kind: AbsenceKind, attempted: int, absent: int) -> WindowObservation:
     counts = {
         "absent_transport_failure": 0,
         "absent_guard_shed": 0,
@@ -116,9 +114,7 @@ def test_mixed_kinds_each_get_a_first_class_event() -> None:
 
 
 def test_absent_rate_at_tolerance_is_healthy_but_still_reported() -> None:
-    observation = _bypass_observation(
-        AbsenceKind.CALLER_TIMEOUT, attempted=100, absent=1
-    )
+    observation = _bypass_observation(AbsenceKind.CALLER_TIMEOUT, attempted=100, absent=1)
     assessment = assess_window(observation, policy=AbsencePolicy(max_absent_rate=0.01))
     assert assessment.state is WindowState.HEALTHY
     assert assessment.clean is True
@@ -129,9 +125,7 @@ def test_absent_rate_at_tolerance_is_healthy_but_still_reported() -> None:
 
 
 def test_absent_rate_just_above_tolerance_alerts() -> None:
-    observation = _bypass_observation(
-        AbsenceKind.CALLER_TIMEOUT, attempted=100, absent=2
-    )
+    observation = _bypass_observation(AbsenceKind.CALLER_TIMEOUT, attempted=100, absent=2)
     assessment = assess_window(observation, policy=AbsencePolicy(max_absent_rate=0.01))
     assert assessment.state is WindowState.PARTIAL_BYPASS
     assert assessment.alert is True
@@ -181,9 +175,7 @@ def test_expected_traffic_missing_with_live_caller_alerts() -> None:
         heartbeats_expected=4,
         heartbeats_received=4,
     )
-    assessment = assess_window(
-        observation, baseline=TrafficBaseline(min_expected_attempts=10)
-    )
+    assessment = assess_window(observation, baseline=TrafficBaseline(min_expected_attempts=10))
     assert assessment.state is WindowState.EXPECTED_TRAFFIC_MISSING
     assert assessment.alert is True
     assert assessment.clean is False
@@ -197,18 +189,14 @@ def test_expected_traffic_missing_without_heartbeat_is_indeterminate() -> None:
         heartbeats_expected=4,
         heartbeats_received=0,
     )
-    assessment = assess_window(
-        observation, baseline=TrafficBaseline(min_expected_attempts=10)
-    )
+    assessment = assess_window(observation, baseline=TrafficBaseline(min_expected_attempts=10))
     assert assessment.state is WindowState.INDETERMINATE
     assert assessment.alert is True
     assert assessment.clean is False
 
 
 def test_healthy_traffic_with_violations_is_clean_state_with_rate() -> None:
-    observation = WindowObservation(
-        window_id="w-healthy", attempted=50, evaluated=50, violations=5
-    )
+    observation = WindowObservation(window_id="w-healthy", attempted=50, evaluated=50, violations=5)
     assessment = assess_window(observation)
     assert assessment.state is WindowState.HEALTHY
     assert assessment.clean is True
@@ -311,9 +299,7 @@ def test_summary_rate_uses_summed_denominators_not_average() -> None:
             absent_caller_timeout=1,
         )
     )
-    large = assess_window(
-        WindowObservation(window_id="w-large", attempted=1000, evaluated=1000)
-    )
+    large = assess_window(WindowObservation(window_id="w-large", attempted=1000, evaluated=1000))
     summary = summarize_windows((small, large), violations_total=0)
     assert summary.absent_rate == pytest.approx(1 / 1002)
     assert summary.attempted == 1002
@@ -352,9 +338,7 @@ def test_summary_clean_only_when_every_window_clean() -> None:
 def test_summary_empty_rejected_and_violations_bounded() -> None:
     with pytest.raises(ValueError, match="zero windows"):
         summarize_windows((), violations_total=0)
-    healthy = assess_window(
-        WindowObservation(window_id="w-a", attempted=10, evaluated=10)
-    )
+    healthy = assess_window(WindowObservation(window_id="w-a", attempted=10, evaluated=10))
     with pytest.raises(ValueError, match="exceeds total evaluated"):
         summarize_windows((healthy,), violations_total=11)
 
@@ -378,9 +362,7 @@ def test_parse_observation_record_round_trip() -> None:
 
 def test_parse_observation_record_rejects_bad_wire_shapes() -> None:
     with pytest.raises(ValueError, match="unknown observation keys"):
-        parse_observation_record(
-            {"window_id": "w", "attempted": 0, "evaluated": 0, "x": 1}
-        )
+        parse_observation_record({"window_id": "w", "attempted": 0, "evaluated": 0, "x": 1})
     with pytest.raises(ValueError, match="unknown absence kind"):
         parse_observation_record(
             {
@@ -393,13 +375,9 @@ def test_parse_observation_record_rejects_bad_wire_shapes() -> None:
     with pytest.raises(ValueError, match="integer count"):
         parse_observation_record({"window_id": "w", "attempted": True, "evaluated": 0})
     with pytest.raises(ValueError, match="integer count"):
-        parse_observation_record(
-            {"window_id": "w", "attempted": 100.0, "evaluated": 100.0}
-        )
+        parse_observation_record({"window_id": "w", "attempted": 100.0, "evaluated": 100.0})
     with pytest.raises(ValueError, match="integer count"):
-        parse_observation_record(
-            {"window_id": "w", "attempted": "100", "evaluated": "100"}
-        )
+        parse_observation_record({"window_id": "w", "attempted": "100", "evaluated": "100"})
 
 
 def test_parse_scenario_record_round_trip_and_rejects() -> None:
