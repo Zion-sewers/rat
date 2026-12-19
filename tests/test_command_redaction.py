@@ -1,0 +1,196 @@
+"""Rat #135: secret-bearing server_command must not reach logs or reports.
+
+The PII tokenizer only catches known secret shapes. These tests pin the
+name-driven redaction: when an argument name says the value is a secret
+(``--api-key``, ``--token``, ``--password``, ``*_KEY=``, ``*_TOKEN=``),
+the value is replaced in the stderr startup log and in every report
+format, while non-secret arguments stay readable for provenance.
+"""
+
+from __future__ import annotations
+
+import argparse
+import io
+import json
+import logging
+
+import pytest
+
+from mcp_guard import cli
+from mcp_guard.closed_types import RuleId
+from mcp_guard.escalation import redact_command_args, redact_command_text
+from mcp_guard.fuzzer import FuzzResult, ResultCategory
+from mcp_guard.report import FuzzReport
+
+VALUE = "s3cr3t" + "-value-135"
+REDACTED = "<redacted>"
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["server", "--api-key", VALUE],
+        ["server", f"--api-key={VALUE}"],
+        ["server", "--token", VALUE],
+        ["server", "--password", VALUE],
+        ["server", "--access-token", VALUE],
+        ["server", "--client-secret", VALUE],
+        ["server", "--API-KEY", VALUE],
+        ["server", "-api-key", VALUE],
+        ["server", "--apikey", VALUE],
+        ["server", f"API_KEY={VALUE}"],
+        ["server", f"MY_TOKEN={VALUE}"],
+        ["server", f"SECRET_VALUE={VALUE}"],
+        ["server", f"api_key={VALUE}"],
+    ],
+)
+def test_secret_named_values_are_redacted(argv: list[str]) -> None:
+    redacted = redact_command_args(argv)
+    assert VALUE not in " ".join(redacted)
+    assert REDACTED in " ".join(redacted)
+    assert redacted[0] == "server"
+
+
+def test_secret_value_that_looks_like_a_flag_is_still_redacted() -> None:
+    # Fail closed: a credential starting with dashes is still a credential.
+    redacted = redact_command_args(["server", "--api-key", f"--{VALUE}", "--verbose"])
+    assert VALUE not in " ".join(redacted)
+    assert redacted == ["server", "--api-key", REDACTED, "--verbose"]
+
+
+def test_trailing_secret_flag_without_value_does_not_crash() -> None:
+    assert redact_command_args(["server", "--api-key"]) == ["server", "--api-key"]
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["npx", "some-server"],
+        ["server", "--token-count", "5"],
+        ["server", "--key-file", "/path/to/key.pem"],
+        ["server", "TOKEN_COUNT=5"],
+        ["server", "--verbose", "--port", "8080"],
+        ["server", "-H", "Content-Type: application/json"],
+    ],
+)
+def test_non_secret_arguments_stay_readable(argv: list[str]) -> None:
+    assert redact_command_args(argv) == argv
+
+
+def test_url_userinfo_and_auth_schemes_are_redacted() -> None:
+    redacted = redact_command_args(
+        [
+            "server",
+            f"https://user:{VALUE}@example.com/mcp",
+            f"https://{VALUE}@example.com/mcp",
+            "Bearer",
+            VALUE,
+        ]
+    )
+    joined = " ".join(redacted)
+    assert VALUE not in joined
+    assert "example.com/mcp" in joined
+
+
+def test_sensitive_headers_are_redacted() -> None:
+    redacted = redact_command_args(
+        [
+            "server",
+            "-H",
+            f"Authorization: Bearer {VALUE}",
+            f"--header=X-Api-Key: {VALUE}",
+            "--header",
+            f"Cookie: session={VALUE}",
+        ]
+    )
+    joined = " ".join(redacted)
+    assert VALUE not in joined
+    assert "Authorization:" in joined
+
+
+def test_known_secret_shapes_are_redacted_without_a_name() -> None:
+    shaped = "sk-" + "a" * 24
+    redacted = redact_command_args(["server", shaped])
+    assert shaped not in " ".join(redacted)
+    assert redacted == ["server", REDACTED]
+
+
+def test_command_text_preserves_spacing_and_identity() -> None:
+    command = f"npx  some-server --api-key {VALUE} --port 8080"
+    redacted = redact_command_text(command)
+    assert VALUE not in redacted
+    assert redacted == f"npx  some-server --api-key {REDACTED} --port 8080"
+
+
+def test_command_text_quoted_secret_spanning_tokens() -> None:
+    command = f'server --password "{VALUE} second-half" --verbose'
+    redacted = redact_command_text(command)
+    assert VALUE not in redacted
+    assert "second-half" not in redacted
+    assert redacted.endswith("--verbose")
+
+
+def _report() -> FuzzReport:
+    result = FuzzResult(
+        tool_name="lookup",
+        probe_name="p",
+        payload_value="x",
+        category=ResultCategory.FINDING,
+        rule_id=RuleId.SHELL_INJECTION,
+        severity="high",
+    )
+    return FuzzReport(
+        server_command=f"npx some-server --api-key {VALUE} API_TOKEN={VALUE}",
+        tools_fuzzed=1,
+        total_payloads=1,
+        results=[result],
+    )
+
+
+@pytest.mark.parametrize("emit", ["to_table", "to_json", "to_sarif"])
+def test_no_report_format_carries_the_secret(emit: str) -> None:
+    buf = io.StringIO()
+    getattr(_report(), emit)(buf)
+    emitted = buf.getvalue()
+    assert VALUE not in emitted
+    assert "some-server" in emitted
+    assert REDACTED in emitted
+
+
+def test_json_provenance_identifies_target_without_credentials() -> None:
+    buf = io.StringIO()
+    _report().to_json(buf)
+    data = json.loads(buf.getvalue())
+    assert data["server"] == f"npx some-server --api-key {REDACTED} API_TOKEN={REDACTED}"
+    assert data["_provenance"]["data_source"] == data["server"]
+
+
+def test_cli_startup_log_redacts_secret_args(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    class _EmptyTransport:
+        def __init__(self, command: list[str], timeout: float = 10.0) -> None:
+            self.command = command
+
+        def __enter__(self) -> _EmptyTransport:
+            return self
+
+        def __exit__(self, *exc: object) -> None:
+            return None
+
+        def list_tools(self) -> list[dict[str, str]]:
+            return []
+
+    monkeypatch.setattr(cli, "StdioTransport", _EmptyTransport)
+    args = argparse.Namespace(
+        server_command=["--", "some-server", "--api-key", VALUE],
+        timeout=1.0,
+        delay_ms=0,
+        format="table",
+        allow_empty_error_responses=False,
+        allow_identical_error_responses=False,
+    )
+    with caplog.at_level(logging.INFO, logger="mcp_guard.cli"):
+        cli._run_fuzz(args)
+    assert VALUE not in caplog.text
+    assert f"Starting MCP server: some-server --api-key {REDACTED}" in caplog.text
