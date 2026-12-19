@@ -498,8 +498,10 @@ class TestQuarantineLifecycleClosure:
         saved = json.loads(streaks.read_text(encoding="utf-8"))
         assert saved[target]["streak"] == 1  # restarted, not inherited 9 + 1
 
-    def test_cleanup_prompt_surfaced_to_stderr(self, capsys) -> None:  # type: ignore[no-untyped-def]
+    def test_cleanup_prompt_surfaced_to_stderr(self, capsys, monkeypatch) -> None:  # type: ignore[no-untyped-def]
         from mcp_guard.quarantine import _surface_prompts
+
+        monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
 
         report = run_suite(
             {"guard-check": lambda: True, "active": lambda: True},
