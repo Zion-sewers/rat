@@ -1993,13 +1993,20 @@ to this repo, and every threshold is this unit's calibration.
   originating boundary. A fallback outside the boundary is never
   selected, even listed first with spare capacity. When only
   cross-boundary capacity remains, the item is blocked and the
-  event names the boundary. A primary outside the item boundary
-  blocks the same way.
+  event names both boundaries and the foreign experts. A primary
+  outside the item boundary never serves; the item reroutes to an
+  in-boundary fallback when one has capacity and blocks otherwise.
 - Saturation signal: the report carries the pressure rate
-  (rerouted + dropped + blocked over contract-valid items) and
-  fires `saturation_signal` at the policy threshold over at least
-  the policy minimum sample. `RerouteMonitor` accumulates reports
-  so a sustained spike fires across small batches.
+  (rerouted + dropped + blocked over contract-valid items), the
+  loss rate (dropped + blocked only), and the experts at capacity.
+  `saturation_signal` fires at the policy threshold over at least
+  the policy minimum sample. `RerouteMonitor` keeps a sliding
+  window of recent reports, so a spike fires on recent behavior,
+  fires across small batches, and clears after calm.
+- Runnable surface: `python -m mcp_guard.reroute_audit
+  docs/examples/reroute-batch.json` prints the report as JSON and
+  exits 0 clean, 1 when the gate fails (saturation signal, or any
+  dropped or blocked item), 2 on input errors.
 
 Boundaries, deliberate: capacities and boundaries are
 caller-declared and per batch; the module routes a declared batch
