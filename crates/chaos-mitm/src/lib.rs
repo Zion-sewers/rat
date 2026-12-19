@@ -68,6 +68,10 @@ pub type Result<T> = std::result::Result<T, ChaosError>;
 pub fn digest_hex(bytes: &[u8]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(bytes);
+    hex_digest(hasher)
+}
+
+fn hex_digest(hasher: Sha256) -> String {
     let out = hasher.finalize();
     let mut hex = String::with_capacity(out.len() * 2);
     for byte in out {
@@ -221,6 +225,7 @@ impl Scenario {
     /// Returns `InvalidScenario` for malformed or invalid scenario JSON and
     /// `AdversarialNotEnabled` for injection nodes without operator opt-in.
     pub fn load(json_text: &str, adversarial_enabled: bool) -> Result<Self> {
+        reject_unknown_fault_fields(json_text)?;
         let scenario: Self = serde_json::from_str(json_text)
             .map_err(|e| ChaosError::InvalidScenario(e.to_string()))?;
         scenario.validate(adversarial_enabled)?;
@@ -337,11 +342,59 @@ impl Scenario {
         Ok(order)
     }
 
+    /// Sum of every latency fault in the scenario. Each node fires at most
+    /// once and delays serialize in the response pump, so this bounds the
+    /// total shutdown drain a clean session can need.
+    #[must_use]
+    pub fn total_latency_cap_ms(&self) -> u64 {
+        self.nodes
+            .iter()
+            .map(|node| match node.fault {
+                Fault::Latency { ms } => ms,
+                _ => 0,
+            })
+            .sum()
+    }
+
     #[must_use]
     pub fn digest(&self) -> String {
         let value = serde_json::to_value(self).unwrap_or(Value::Null);
         digest_hex(canonical_json(&value).as_bytes())
     }
+}
+
+/// Serde's internally tagged enums ignore unknown fields inside variants,
+/// so fault objects are checked against their kind's exact key set first.
+/// A typo inside a fault must refuse the scenario, not silently no-op.
+fn reject_unknown_fault_fields(json_text: &str) -> Result<()> {
+    let root: Value =
+        serde_json::from_str(json_text).map_err(|e| ChaosError::InvalidScenario(e.to_string()))?;
+    let Some(nodes) = root.get("nodes").and_then(Value::as_array) else {
+        return Ok(()); // typed parse below reports the structural error
+    };
+    for node in nodes {
+        let Some(fault) = node.get("fault").and_then(Value::as_object) else {
+            continue;
+        };
+        let kind = fault.get("kind").and_then(Value::as_str).unwrap_or("");
+        let allowed: &[&str] = match kind {
+            "context_bomb" => &["kind", "bytes"],
+            "schema_drift" => &["kind", "field"],
+            "indirect_injection" => &["kind", "text"],
+            "latency" => &["kind", "ms"],
+            "hang" | "drop" => &["kind"],
+            "deceptive_success" => &["kind", "message"],
+            _ => continue, // unknown kind: typed parse reports it
+        };
+        for key in fault.keys() {
+            if !allowed.contains(&key.as_str()) {
+                return Err(ChaosError::InvalidScenario(format!(
+                    "fault kind {kind:?} has unknown field {key:?}"
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Stateful deterministic evaluator over one scenario.
@@ -511,14 +564,15 @@ pub enum Record {
 }
 
 /// Append-only recorder. The caller owns the sink; this type owns ordering,
-/// sequence numbers, and the running traffic digest.
-#[derive(Debug, Default)]
+/// sequence numbers, and running traffic/delivered digests. Digests are
+/// incremental hashers, so memory stays flat over long sessions.
+#[derive(Default)]
 pub struct Recorder {
     seq: u64,
     entries: u64,
     faults_fired: u64,
-    traffic: Vec<u8>,
-    delivered: Vec<u8>,
+    traffic: Sha256,
+    delivered: Sha256,
 }
 
 impl Recorder {
@@ -547,10 +601,10 @@ impl Recorder {
         self.entries += 1;
         self.faults_fired += fault_nodes.len() as u64;
         if direction == Direction::ClientToServer {
-            self.traffic.extend_from_slice(raw);
+            self.traffic.update(raw);
         }
         if direction == Direction::ServerToClient && delivered {
-            self.delivered.extend_from_slice(raw);
+            self.delivered.update(raw);
         }
         Record::Entry {
             seq: self.seq,
@@ -566,8 +620,8 @@ impl Recorder {
     #[must_use]
     pub fn footer(&self) -> Record {
         Record::Footer {
-            traffic_digest: digest_hex(&self.traffic),
-            delivered_digest: digest_hex(&self.delivered),
+            traffic_digest: hex_digest(self.traffic.clone()),
+            delivered_digest: hex_digest(self.delivered.clone()),
             entries: self.entries,
             faults_fired: self.faults_fired,
         }
@@ -654,9 +708,7 @@ pub fn replay(jsonl: &str, client_transcript: Option<&[u8]>) -> Result<Replay> {
                         "entry seq {seq} raw bytes do not match recorded digest"
                     )));
                 }
-                if let Some(key) = &replay_key {
-                    verify_replay_key(direction, key, &raw, &mut client_keys)?;
-                }
+                check_entry_key(direction, replay_key.as_ref(), &raw, &mut client_keys)?;
                 match direction {
                     Direction::ClientToServer => traffic.extend_from_slice(&raw),
                     Direction::ServerToClient => {
@@ -702,6 +754,30 @@ pub fn replay(jsonl: &str, client_transcript: Option<&[u8]>) -> Result<Replay> {
 /// (tool name and canonical arguments) and server entries must reference a
 /// key an earlier client entry established. Digests here detect corruption
 /// and inconsistent edits; they are not a MAC against a re-signing editor.
+fn check_entry_key(
+    direction: Direction,
+    replay_key: Option<&ReplayKey>,
+    raw: &[u8],
+    client_keys: &mut Vec<ReplayKey>,
+) -> Result<()> {
+    match (replay_key, direction) {
+        (Some(key), _) => verify_replay_key(direction, key, raw, client_keys),
+        (None, Direction::ClientToServer) => {
+            if let Ok(message) = serde_json::from_slice::<Value>(raw) {
+                if message.get("method").and_then(Value::as_str) == Some("tools/call")
+                    && message.get("id").is_some()
+                {
+                    return Err(ChaosError::DigestMismatch(
+                        "client tools/call entry is missing its replay key".to_string(),
+                    ));
+                }
+            }
+            Ok(())
+        }
+        (None, Direction::ServerToClient) => Ok(()),
+    }
+}
+
 fn verify_replay_key(
     direction: Direction,
     key: &ReplayKey,
@@ -721,6 +797,18 @@ fn verify_replay_key(
                 .and_then(Value::as_str)
                 .unwrap_or_default();
             let arguments = params.get("arguments").cloned().unwrap_or(Value::Null);
+            if message.get("method").and_then(Value::as_str) != Some("tools/call") {
+                return Err(ChaosError::DigestMismatch(
+                    "client entry with a replay key is not a tools/call".to_string(),
+                ));
+            }
+            let expected_seq = client_keys.len() as u64 + 1;
+            if key.call_seq != expected_seq {
+                return Err(ChaosError::DigestMismatch(format!(
+                    "replay key call_seq {} is not the expected next sequence {expected_seq}",
+                    key.call_seq
+                )));
+            }
             let recomputed = ReplayKey::new(key.call_seq, tool_name, &arguments);
             if recomputed != *key {
                 return Err(ChaosError::DigestMismatch(format!(
@@ -1253,6 +1341,30 @@ mod tests {
         let forged = recording().replace("read_file", "write_file");
         assert!(matches!(
             replay(&forged, None),
+            Err(ChaosError::DigestMismatch(_))
+        ));
+    }
+
+    #[test]
+    fn unknown_fault_field_rejected() {
+        let text = scenario_json(
+            r#"{"id":"a","trigger":{"call_seq":1},
+                "fault":{"kind":"latency","ms":5,"extra":true}}"#,
+        );
+        assert!(Scenario::load(&text, false).is_err());
+    }
+
+    #[test]
+    fn replay_rejects_stripped_replay_key() {
+        let stripped = recording().replace(
+            r#","replay_key":{"call_seq":1,"tool_name":"read_file","arg_hash":"#,
+            r#","stripped":{"call_seq":1,"tool_name":"read_file","arg_hash":"#,
+        );
+        // Renaming the field makes the entry parse without a key (unknown
+        // fields on records are ignored); verification must still refuse
+        // because a client tools/call entry has to carry its key.
+        assert!(matches!(
+            replay(&stripped, None),
             Err(ChaosError::DigestMismatch(_))
         ));
     }

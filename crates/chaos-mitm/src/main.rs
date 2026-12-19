@@ -35,7 +35,7 @@ use std::time::Duration;
 
 use chaos_mitm::{
     apply_faults, canonical_json, replay, score, Direction, Engine, Fault, OutcomeContract, Record,
-    Recorder, ReplayKey, Scenario, WireAction, MAX_LATENCY_MS,
+    Recorder, ReplayKey, Scenario, WireAction,
 };
 use serde_json::Value;
 
@@ -131,6 +131,9 @@ fn parse_proxy_flags(args: &[String]) -> Result<(Option<String>, Option<String>,
     while index < args.len() {
         match args[index].as_str() {
             "--scenario" => {
+                if scenario.is_some() {
+                    return Err("duplicate --scenario flag".to_string());
+                }
                 scenario = Some(
                     args.get(index + 1)
                         .ok_or("--scenario requires a value")?
@@ -139,6 +142,9 @@ fn parse_proxy_flags(args: &[String]) -> Result<(Option<String>, Option<String>,
                 index += 2;
             }
             "--record" => {
+                if record_path.is_some() {
+                    return Err("duplicate --record flag".to_string());
+                }
                 record_path = Some(
                     args.get(index + 1)
                         .ok_or("--record requires a value")?
@@ -147,6 +153,9 @@ fn parse_proxy_flags(args: &[String]) -> Result<(Option<String>, Option<String>,
                 index += 2;
             }
             "--enable-adversarial" => {
+                if adversarial {
+                    return Err("duplicate --enable-adversarial flag".to_string());
+                }
                 adversarial = true;
                 index += 1;
             }
@@ -213,6 +222,7 @@ fn run_proxy(args: &[String]) -> i32 {
     let server_writer = Arc::new(Mutex::new(server_stdin));
     let pending: Pending = Arc::new(Mutex::new(HashMap::new()));
     let hang_active = Arc::new(AtomicBool::new(false));
+    let protocol_failed = Arc::new(AtomicBool::new(false));
 
     // Server-to-client pump.
     let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
@@ -228,14 +238,22 @@ fn run_proxy(args: &[String]) -> i32 {
 
     // Client-to-server pump on this thread; faults evaluate here, at call
     // time, in deterministic call_seq order.
-    pump_client_to_server(&server_writer, &pending, &shared_recorder, &mut engine);
+    pump_client_to_server(
+        &server_writer,
+        &pending,
+        &shared_recorder,
+        &mut engine,
+        &protocol_failed,
+    );
 
     shutdown(
         child,
         server_writer,
         &done_rx,
         &hang_active,
+        &protocol_failed,
         &shared_recorder,
+        scenario.total_latency_cap_ms(),
     )
 }
 
@@ -272,7 +290,9 @@ fn shutdown(
     server_writer: Arc<Mutex<std::process::ChildStdin>>,
     done_rx: &std::sync::mpsc::Receiver<()>,
     hang_active: &Arc<AtomicBool>,
+    protocol_failed: &Arc<AtomicBool>,
     shared_recorder: &SharedRecorder,
+    total_latency_cap_ms: u64,
 ) -> i32 {
     if let Ok(mut writer) = server_writer.lock() {
         let _ = writer.flush();
@@ -303,18 +323,26 @@ fn shutdown(
         let _ = kill_tx.send(());
         let _ = wait_rx.recv_timeout(Duration::from_secs(2));
     }
-    // A parked hang fault never drains, so it gets a short window;
-    // otherwise allow the longest latency fault to land.
-    let drain = if hang_active.load(Ordering::SeqCst) || !child_exited {
-        Duration::from_millis(200)
-    } else {
-        Duration::from_millis(MAX_LATENCY_MS + 5_000)
-    };
-    let _ = done_rx.recv_timeout(drain);
+    // A parked hang fault never drains, so it gets a short window and is
+    // not a failure: the undelivered response is recorded as such. Any
+    // other session must drain fully; delays serialize in the pump, so
+    // the bound is the scenario's total latency cap, not one fault.
+    let hang = hang_active.load(Ordering::SeqCst);
+    let drain = drain_timeout(total_latency_cap_ms, hang);
+    let drained = done_rx.recv_timeout(drain).is_ok();
+    if !drained && !hang {
+        eprintln!(
+            "chaos-mitm: response pump did not drain within {drain:?};              recording is truncated and the session is marked failed"
+        );
+    }
+    let _ = child_exited;
     // Close before the footer so a late pump entry cannot land after it;
     // the footer itself writes directly under the lock.
     if let Ok(mut guard) = shared_recorder.lock() {
         guard.closed = true;
+        if (!drained && !hang) || protocol_failed.load(Ordering::SeqCst) {
+            guard.failed = true;
+        }
         if let Some((recorder, file)) = guard.inner.as_mut() {
             let footer = recorder.footer();
             let written = serde_json::to_string(&footer)
@@ -336,6 +364,7 @@ fn pump_client_to_server(
     pending: &Pending,
     shared_recorder: &SharedRecorder,
     engine: &mut Engine,
+    protocol_failed: &Arc<AtomicBool>,
 ) {
     let stdin = io::stdin();
     let mut reader = BufReader::new(stdin.lock());
@@ -351,12 +380,26 @@ fn pump_client_to_server(
             if message.get("method").and_then(Value::as_str) == Some("tools/call")
                 && message.get("id").is_some()
             {
-                call_seq += 1;
-                replay_key = tool_call_key(&message, call_seq);
+                // Only a well-formed call consumes a sequence number; a
+                // malformed one must not shift later triggers.
+                replay_key = tool_call_key(&message, call_seq + 1);
                 if let (Some(id), Some(key)) = (message.get("id"), replay_key.clone()) {
+                    call_seq += 1;
                     let faults = engine.faults_for(key.call_seq, &key.tool_name);
                     if let Ok(mut map) = pending.lock() {
-                        map.insert(canonical_json(id), CallInfo { key, faults });
+                        match map.entry(canonical_json(id)) {
+                            std::collections::hash_map::Entry::Vacant(entry) => {
+                                entry.insert(CallInfo { key, faults });
+                            }
+                            std::collections::hash_map::Entry::Occupied(_) => {
+                                eprintln!(
+                                    "chaos-mitm: duplicate pending JSON-RPC id {}; \
+                                     keeping the first call, session marked failed",
+                                    canonical_json(id)
+                                );
+                                protocol_failed.store(true, Ordering::SeqCst);
+                            }
+                        }
                     }
                 }
             }
@@ -416,11 +459,14 @@ fn pump_server_to_client(
                 replay_key = Some(call.key.clone());
                 if !call.faults.is_empty() {
                     fault_nodes = call.faults.iter().map(|(id, _)| id.clone()).collect();
+                    let before = message.clone();
                     action = apply_faults(&mut message, &call.faults);
-                    // Re-serialize only when a fault rewrote content.
-                    // Latency, drop, and hang deliver and record the exact
-                    // server bytes.
-                    if call.faults.iter().any(|(_, fault)| fault.mutates()) {
+                    // Re-serialize only when a fault actually rewrote
+                    // content. Latency, drop, hang, and mutation faults
+                    // that turn out to be no-ops (drift on an absent
+                    // field, bomb on an error response) deliver and record
+                    // the exact server bytes.
+                    if message != before {
                         let mut serialized = canonical_json(&message).into_bytes();
                         serialized.push(b'\n');
                         delivered_raw = serialized;
@@ -558,5 +604,55 @@ fn run_score(args: &[String]) -> i32 {
         0
     } else {
         2
+    }
+}
+
+/// Shutdown drain bound. Hang faults park the pump by design and get a
+/// short window; every other session gets the scenario's total latency
+/// cap (delays serialize) plus slack for process teardown.
+fn drain_timeout(total_latency_cap_ms: u64, hang_active: bool) -> Duration {
+    if hang_active {
+        Duration::from_millis(200)
+    } else {
+        Duration::from_millis(total_latency_cap_ms + 5_000)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn drain_bound_covers_serialized_latency() {
+        // Two maximum latency faults serialize to 120s in the pump; the
+        // drain bound must cover the sum, not a single fault.
+        assert_eq!(
+            drain_timeout(120_000, false),
+            Duration::from_millis(125_000)
+        );
+        assert_eq!(drain_timeout(0, false), Duration::from_millis(5_000));
+        assert_eq!(drain_timeout(120_000, true), Duration::from_millis(200));
+    }
+
+    #[test]
+    fn proxy_flags_reject_duplicates_and_unknowns() {
+        let dup = vec![
+            "--scenario".to_string(),
+            "a".to_string(),
+            "--scenario".to_string(),
+            "b".to_string(),
+        ];
+        assert!(parse_proxy_flags(&dup).is_err());
+        let unknown = vec!["--bogus".to_string()];
+        assert!(parse_proxy_flags(&unknown).is_err());
+        let ok = vec![
+            "--scenario".to_string(),
+            "a".to_string(),
+            "--enable-adversarial".to_string(),
+        ];
+        let (scenario, record, adversarial) = parse_proxy_flags(&ok).unwrap();
+        assert_eq!(scenario.as_deref(), Some("a"));
+        assert!(record.is_none());
+        assert!(adversarial);
     }
 }
