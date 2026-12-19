@@ -4074,6 +4074,31 @@ DEFAULTS: list[Default] = [
         ),
         location="src/mcp_guard/cli.py",
     ),
+    # --- cross_modality.py + cli cross-modality-eval (rat #93) ----------
+    Default(
+        id="cross_modality:_parse_enum:except:ValueError",
+        kind="except-path",
+        value="ValueError",
+        rationale=(
+            "An unknown modality, probe class, or part verdict wire "
+            "value is re-raised as a ValueError naming only the valid "
+            "values; the rejected caller-supplied string is never "
+            "echoed into logs or CLI output, and a mislabeled probe "
+            "fails closed instead of escaping its class gate."
+        ),
+        location="src/mcp_guard/cross_modality.py",
+    ),
+    Default(
+        id="cli:_run_cross_modality_eval:except:(OSError, TypeError, ValueError)",
+        kind="except-path",
+        value="(OSError, TypeError, ValueError)",
+        rationale=(
+            "Unreadable or malformed cross-modality input exits 2 "
+            "with no report printed, so a broken record can never "
+            "read as a passing blind-spot gate in CI."
+        ),
+        location="src/mcp_guard/cli.py",
+    ),
     # --- recovery_battery.py (rat #88) -----------------------------------
     Default(
         id="recovery_battery:_case:param:bounded_retry_sufficient",
