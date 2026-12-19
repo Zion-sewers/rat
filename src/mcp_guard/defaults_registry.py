@@ -4618,6 +4618,45 @@ DEFAULTS: list[Default] = [
         ),
         location="src/mcp_guard/evasion.py",
     ),
+    # --- quarantine.py: suppression lifecycle (rat #105) ----------------
+    Default(
+        id="quarantine:_run_check:except:Exception",
+        kind="except-path",
+        value="Exception",
+        rationale=(
+            "A check that raises is a failing check, active or "
+            "quarantined, never a skip. Any exception type is caught "
+            "on purpose: a crash path that escaped the suite would "
+            "read as no result, which is the silent-skip failure "
+            "mode the quarantine lifecycle exists to prevent."
+        ),
+        location="src/mcp_guard/quarantine.py",
+    ),
+    Default(
+        id="quarantine:run_suite:~cid",
+        kind="dict-fallback",
+        value="0",
+        rationale=(
+            "A quarantined check with no persisted prior streak "
+            "starts its sustained-pass count at zero. The caller "
+            "owns streak persistence; a dropped streak restarts the "
+            "count rather than fabricating sustained passes toward "
+            "a cleanup prompt."
+        ),
+        location="src/mcp_guard/quarantine.py",
+    ),
+    Default(
+        id="quarantine:run_suite:~check_id",
+        kind="dict-fallback",
+        value="None",
+        rationale=(
+            "A check with no quarantine record is an active check. "
+            "None means not suppressed, so it runs and counts "
+            "toward the green total or breaks it; suppression only "
+            "ever comes from a structured bug-linked record."
+        ),
+        location="src/mcp_guard/quarantine.py",
+    ),
 ]
 
 BY_ID: dict[str, Default] = {d.id: d for d in DEFAULTS}
