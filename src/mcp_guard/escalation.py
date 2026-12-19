@@ -379,7 +379,7 @@ def redact_command_args(argv: Sequence[str]) -> list[str]:
             continue
         if pending_name:
             pending_name = False
-            if token == "=":
+            if token == "=":  # nosec B105 - separator comparison, not a credential
                 redacted.append(token)
                 expect_secret = True
                 continue

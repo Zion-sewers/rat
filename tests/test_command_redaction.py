@@ -295,5 +295,7 @@ def test_combined_header_and_colon_flag_forms() -> None:
 
 
 def test_spaced_assignment_and_single_quoted_json() -> None:
-    redacted = redact_command_args(["server", "API_KEY", "=", VALUE, "{'api_key': '" + VALUE + "'}"])
+    redacted = redact_command_args(
+        ["server", "API_KEY", "=", VALUE, "{'api_key': '" + VALUE + "'}"]
+    )
     assert VALUE not in " ".join(redacted)
