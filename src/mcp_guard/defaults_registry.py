@@ -4249,6 +4249,19 @@ DEFAULTS: list[Default] = [
         ),
         location="src/mcp_guard/recovery_battery.py",
     ),
+    # --- reroute_audit.py: CLI input-error path (rat #90) --------------
+    Default(
+        id="reroute_audit:main:except:(OSError, ValueError)",
+        kind="except-path",
+        value="(OSError, ValueError)",
+        rationale=(
+            "A batch file that cannot be read or parsed audits "
+            "nothing and exits 2; there is no default batch to "
+            "fall back to, so input errors never masquerade as a "
+            "clean audit."
+        ),
+        location="src/mcp_guard/reroute_audit.py",
+    ),
 ]
 
 BY_ID: dict[str, Default] = {d.id: d for d in DEFAULTS}
