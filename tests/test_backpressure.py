@@ -293,3 +293,83 @@ def test_wrong_type_caller_is_programming_error_not_a_submission() -> None:
         gateway.call_tool("search", {}, "low")  # type: ignore[arg-type]
     snap = gateway.admission_snapshot()
     assert snap.submitted == 0 and snap.in_flight == 0
+
+
+def test_forged_ticket_cannot_inflate_capacity() -> None:
+    intake = BoundedIntake(BackpressurePolicy(max_in_flight=1))
+    held = intake.try_admit()
+    assert isinstance(held, AdmissionTicket)
+    # Public construction without the mint token is refused.
+    with pytest.raises(TypeError, match="minted by"):
+        AdmissionTicket(intake, object())
+    # Capacity is still exactly 1.
+    assert isinstance(intake.try_admit(), OverflowRejection)
+    held.release()
+    snap = intake.snapshot()
+    assert snap.in_flight == 0 and snap.completed == 1
+
+
+def test_misspelled_capacity_key_fails_closed() -> None:
+    with pytest.raises(ValueError, match="unknown keys"):
+        BackpressurePolicy.from_mapping({"max_inflight": 5})
+    with pytest.raises(ValueError, match="unknown keys"):
+        GatewayPolicy.from_mapping({"backpressure": {"capacity": 5}})
+
+
+def test_overflow_error_rejection_attribute_is_not_a_content_denial() -> None:
+    intake = BoundedIntake(BackpressurePolicy(max_in_flight=1))
+    held = intake.try_admit()
+    assert isinstance(held, AdmissionTicket)
+    refusal = intake.try_admit()
+    assert isinstance(refusal, OverflowRejection)
+    error = IntakeOverflowError(refusal)
+    # ProblemError.rejection is the rat #92 content-denial refusal;
+    # overflow is 503, so it stays None. The typed refusal lives on
+    # overflow_rejection.
+    assert error.rejection is None
+    assert error.overflow_rejection is refusal
+    assert refusal.rejected_total == 1
+    held.release()
+
+
+def test_concurrent_flood_audit_aggregation_and_seq_integrity() -> None:
+    transport = BlockingTransport()
+    gateway = _gateway(transport, capacity=4)
+    admitted: list[threading.Thread] = []
+
+    def call() -> None:
+        gateway.call_tool("search", {"q": "x"}, TrustLevel.LOW)
+
+    for _ in range(4):
+        thread = threading.Thread(target=call)
+        thread.start()
+        admitted.append(thread)
+    for _ in range(4):
+        assert transport.entered.acquire(timeout=10)
+
+    # 250 cheap refusals from many threads: exact accounting, but
+    # retained BACKPRESSURE audit events stay aggregated (first +
+    # every hundredth), so the flood cannot grow guard memory.
+    def flood() -> None:
+        for _ in range(25):
+            with pytest.raises(IntakeOverflowError):
+                gateway.call_tool("search", {"q": "x"}, TrustLevel.LOW)
+
+    flooders = [threading.Thread(target=flood) for _ in range(10)]
+    for thread in flooders:
+        thread.start()
+    for thread in flooders:
+        thread.join(timeout=30)
+    snap = gateway.admission_snapshot()
+    assert (snap.submitted, snap.examined, snap.rejected_overflow) == (254, 4, 250)
+    overflow_events = [e for e in gateway.audit_log.events() if e.kind is AuditKind.BACKPRESSURE]
+    assert [e.backpressure_rejected_total for e in overflow_events] == [1, 100, 200]
+    seqs = [e.seq for e in gateway.audit_log.events()]
+    assert len(seqs) == len(set(seqs)), "duplicate audit seq under concurrency"
+    assert seqs == sorted(seqs)
+
+    transport.release.set()
+    for thread in admitted:
+        thread.join(timeout=10)
+    snap = gateway.admission_snapshot()
+    assert snap.in_flight == 0 and snap.completed == 4
