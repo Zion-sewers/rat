@@ -3941,6 +3941,67 @@ DEFAULTS: list[Default] = [
         ),
         location="src/mcp_guard/cli.py",
     ),
+    Default(
+        id="gateway:GatewayAuditLog._record_locked:param:token_count",
+        kind="param-default",
+        value="0",
+        rationale=(
+            "Locked twin of GatewayAuditLog.record: most audit events "
+            "involve no PII, so the token count defaults to zero."
+        ),
+        location="src/mcp_guard/gateway.py",
+    ),
+    Default(
+        id="gateway:GatewayAuditLog._record_locked:param:scan_rules",
+        kind="param-default",
+        value="()",
+        rationale=(
+            "Locked twin of GatewayAuditLog.record: only inbound-scan "
+            "events carry matched rule ids; absence is empty, never "
+            "invented rules."
+        ),
+        location="src/mcp_guard/gateway.py",
+    ),
+    Default(
+        id="gateway:GatewayAuditLog._record_locked:param:concealment_rules",
+        kind="param-default",
+        value="()",
+        rationale=(
+            "Locked twin of GatewayAuditLog.record: only concealment "
+            "events carry rule ids; absence is empty."
+        ),
+        location="src/mcp_guard/gateway.py",
+    ),
+    Default(
+        id="gateway:GatewayAuditLog._record_locked:param:concealment_off_graph",
+        kind="param-default",
+        value="()",
+        rationale=(
+            "Locked twin of GatewayAuditLog.record: only side-task "
+            "events name off-graph tools; absence is empty."
+        ),
+        location="src/mcp_guard/gateway.py",
+    ),
+    Default(
+        id="gateway:GatewayAuditLog._record_locked:param:intake_truncated_fields",
+        kind="param-default",
+        value="()",
+        rationale=(
+            "Locked twin of GatewayAuditLog.record: only intake "
+            "events name truncated fields; absence is empty."
+        ),
+        location="src/mcp_guard/gateway.py",
+    ),
+    Default(
+        id="gateway:GatewayAuditLog._record_locked:param:token_kinds",
+        kind="param-default",
+        value="()",
+        rationale=(
+            "Locked twin of GatewayAuditLog.record: most audit events "
+            "involve no PII, so token kinds default to empty."
+        ),
+        location="src/mcp_guard/gateway.py",
+    ),
     # --- safety_outcomes.py + cli safety-eval (rat #85) -------------------
     Default(
         id="safety_outcomes:_parse_enum:except:ValueError",
