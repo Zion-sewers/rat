@@ -407,3 +407,23 @@ def test_second_saturation_episode_logs_immediately_with_rate() -> None:
     transport.release.set()
     admitted2.join(timeout=10)
     assert not admitted2.is_alive()
+
+
+def test_episode_rate_uses_interval_not_clamp() -> None:
+    now = [1000.0]
+    intake = BoundedIntake(BackpressurePolicy(max_in_flight=1), clock=lambda: now[0])
+    held = intake.try_admit()
+    assert isinstance(held, AdmissionTicket)
+    first = intake.try_admit()
+    assert isinstance(first, OverflowRejection)
+    assert first.first_in_episode and first.episode_rate_per_s == 0.0
+    now[0] += 2.0
+    second = intake.try_admit()
+    assert isinstance(second, OverflowRejection)
+    # One interval refusal over 2 seconds.
+    assert second.episode_rate_per_s == 0.5
+    now[0] += 2.0
+    third = intake.try_admit()
+    assert isinstance(third, OverflowRejection)
+    assert third.episode_rate_per_s == 0.5
+    held.release()
