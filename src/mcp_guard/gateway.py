@@ -753,6 +753,8 @@ class AuditEvent:
     backpressure_depth: int | None = None
     backpressure_capacity: int | None = None
     backpressure_rejected_total: int | None = None
+    backpressure_episode_rejected: int | None = None
+    backpressure_rate_per_s: float | None = None
 
     def __post_init__(self) -> None:
         if self.backpressure_outcome is not None and self.backpressure_outcome not in (
@@ -842,6 +844,10 @@ class AuditEvent:
             data["backpressure_capacity"] = self.backpressure_capacity
         if self.backpressure_rejected_total is not None:
             data["backpressure_rejected_total"] = self.backpressure_rejected_total
+        if self.backpressure_episode_rejected is not None:
+            data["backpressure_episode_rejected"] = self.backpressure_episode_rejected
+        if self.backpressure_rate_per_s is not None:
+            data["backpressure_rate_per_s"] = self.backpressure_rate_per_s
         return data
 
 
@@ -897,6 +903,8 @@ class GatewayAuditLog:
         backpressure_depth: int | None = None,
         backpressure_capacity: int | None = None,
         backpressure_rejected_total: int | None = None,
+        backpressure_episode_rejected: int | None = None,
+        backpressure_rate_per_s: float | None = None,
     ) -> AuditEvent:
         with self._lock:
             return self._record_locked(
@@ -935,6 +943,8 @@ class GatewayAuditLog:
                 backpressure_depth=backpressure_depth,
                 backpressure_capacity=backpressure_capacity,
                 backpressure_rejected_total=backpressure_rejected_total,
+                backpressure_episode_rejected=backpressure_episode_rejected,
+                backpressure_rate_per_s=backpressure_rate_per_s,
             )
 
     def _record_locked(
@@ -974,6 +984,8 @@ class GatewayAuditLog:
         backpressure_depth: int | None = None,
         backpressure_capacity: int | None = None,
         backpressure_rejected_total: int | None = None,
+        backpressure_episode_rejected: int | None = None,
+        backpressure_rate_per_s: float | None = None,
     ) -> AuditEvent:
         self._seq += 1
         event = AuditEvent(
@@ -1014,6 +1026,8 @@ class GatewayAuditLog:
             backpressure_depth=backpressure_depth,
             backpressure_capacity=backpressure_capacity,
             backpressure_rejected_total=backpressure_rejected_total,
+            backpressure_episode_rejected=backpressure_episode_rejected,
+            backpressure_rate_per_s=backpressure_rate_per_s,
         )
         self._events.append(event)
         return event
@@ -1553,25 +1567,33 @@ class Gateway:
             # is in flight: a programming error (or an overflow
             # refusal below) must not clobber an admitted call's
             # last_exchange state under concurrency.
-            if self._intake_admission.snapshot().in_flight == 0:
+            def _clear_response_id() -> None:
                 self._last_response_id = None
+
+            self._intake_admission.run_if_idle(_clear_response_id)
             raise TypeError("caller_trust must be a TrustLevel")
         admission = self._intake_admission.try_admit()
         if isinstance(admission, OverflowRejection):
-            stripped_name = tool_name.strip() if isinstance(tool_name, str) else ""
-            if stripped_name:
-                log_tool_name, _ = self._tokenizer.tokenize_text(stripped_name)
-                target = self._policy.trust_of(stripped_name)
-            else:
-                log_tool_name = "unknown"
-                target = TrustLevel.LOW
-            # Aggregated saturation logging: the first refusal and
-            # every hundredth record a BACKPRESSURE event carrying
-            # the cumulative rejected total. One retained event per
-            # refusal would let a flood grow guard memory without
-            # bound, converting backpressure into the DoS. Exact
-            # counts always live in admission_snapshot().
-            if admission.rejected_total == 1 or admission.rejected_total % 100 == 0:
+            # Aggregated saturation logging: the first refusal of
+            # each saturation episode and every hundredth refusal
+            # within it record a BACKPRESSURE event carrying depth,
+            # capacity, cumulative total, episode count, and the
+            # episode refusal rate. A later episode logs immediately
+            # however large the cumulative total has grown. One
+            # retained event per refusal would let a flood grow
+            # guard memory without bound, converting backpressure
+            # into the DoS. Exact counts always live in
+            # admission_snapshot(). Name tokenization runs only
+            # inside the logging branch: a refusal that records
+            # nothing does no work on attacker-controlled input.
+            if admission.first_in_episode or admission.episode_rejected % 100 == 0:
+                stripped_name = tool_name.strip() if isinstance(tool_name, str) else ""
+                if stripped_name:
+                    log_tool_name, _ = self._tokenizer.tokenize_text(stripped_name)
+                    target = self._policy.trust_of(stripped_name)
+                else:
+                    log_tool_name = "unknown"
+                    target = TrustLevel.LOW
                 self._audit.record(
                     AuditKind.BACKPRESSURE,
                     log_tool_name,
@@ -1582,6 +1604,8 @@ class Gateway:
                     backpressure_depth=admission.depth,
                     backpressure_capacity=admission.capacity,
                     backpressure_rejected_total=admission.rejected_total,
+                    backpressure_episode_rejected=admission.episode_rejected,
+                    backpressure_rate_per_s=round(admission.episode_rate_per_s, 3),
                 )
             raise IntakeOverflowError(admission)
         ticket: AdmissionTicket = admission
