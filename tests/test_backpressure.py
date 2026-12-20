@@ -373,3 +373,37 @@ def test_concurrent_flood_audit_aggregation_and_seq_integrity() -> None:
         thread.join(timeout=10)
     snap = gateway.admission_snapshot()
     assert snap.in_flight == 0 and snap.completed == 4
+
+
+def test_second_saturation_episode_logs_immediately_with_rate() -> None:
+    transport = BlockingTransport()
+    gateway = _gateway(transport, capacity=1)
+    admitted = threading.Thread(target=lambda: gateway.call_tool("search", {}, TrustLevel.LOW))
+    admitted.start()
+    assert transport.entered.acquire(timeout=10)
+    # Episode 1: 150 refusals. Aggregated events at episode counts 1, 100.
+    for _ in range(150):
+        with pytest.raises(IntakeOverflowError):
+            gateway.call_tool("search", {}, TrustLevel.LOW)
+    transport.release.set()
+    admitted.join(timeout=10)
+    assert not admitted.is_alive()
+    # Episode 2 after the slot freed: first refusal logs at once,
+    # even though the cumulative total is past 100.
+    transport.release.clear()
+    admitted2 = threading.Thread(target=lambda: gateway.call_tool("search", {}, TrustLevel.LOW))
+    admitted2.start()
+    assert transport.entered.acquire(timeout=10)
+    for _ in range(3):
+        with pytest.raises(IntakeOverflowError) as caught:
+            gateway.call_tool("search", {}, TrustLevel.LOW)
+    assert caught.value.overflow_rejection.episode_rejected == 3
+    assert caught.value.overflow_rejection.rejected_total == 153
+    events = [e for e in gateway.audit_log.events() if e.kind is AuditKind.BACKPRESSURE]
+    assert [e.backpressure_episode_rejected for e in events] == [1, 100, 1]
+    assert [e.backpressure_rejected_total for e in events] == [1, 100, 151]
+    assert all(e.backpressure_rate_per_s is not None for e in events)
+    assert all(e.backpressure_rate_per_s >= 0 for e in events)  # type: ignore[operator]
+    transport.release.set()
+    admitted2.join(timeout=10)
+    assert not admitted2.is_alive()
