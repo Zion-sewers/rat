@@ -2182,17 +2182,20 @@ and timeout handling is where unexamined passage sneaks in.
   typed `REJECTED_OVERFLOW` outcome (`IntakeOverflowError`, RFC 9457
   problem, status 503, depth + capacity only, never content). The
   transport is never called and no content verdict is minted for a
-  refused call. The CLI gateway line carries `overflow: true` with
-  `denied: true`; integrations treat it as block-with-signal and may
+  refused call. The CLI gateway line carries `overflow: true` and
+  deliberately no `denied` marker; integrations treat it as block-with-signal and may
   retry later, never as passage.
 - Accounting reconciles at every instant
   (`Gateway.admission_snapshot`): `submitted == examined +
   rejected_overflow` and `examined == completed + in_flight`. An
   admitted call releases its slot in a `finally`, so denials and
   transport failures cannot leak capacity; a double release raises.
-  Saturation is a logged security event: one `backpressure` audit
-  event per refusal (outcome, depth, capacity), so a flood is
-  visible as an attack pattern, not absorbed as latency.
+  Saturation is a logged security event: the first refusal and
+  every hundredth record a `backpressure` audit event (outcome,
+  depth, capacity, cumulative rejected total), so a flood is
+  visible as an attack pattern, not absorbed as latency, and the
+  refusal path cannot grow audit memory without bound. Exact
+  counts always live in the admission snapshot.
 - Boundaries, deliberate: the bound is per gateway instance,
   in-process; it does not coordinate across replicas. Examined means
   admitted into examination, not allowed -- later gates still deny.
