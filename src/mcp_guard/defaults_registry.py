@@ -664,7 +664,7 @@ DEFAULTS: list[Default] = [
     ),
     # --- gateway.py (rat #66) ------------------------------------------
     Default(
-        id="gateway:Gateway.call_tool:param:caller_trust",
+        id="gateway:Gateway._call_tool_admitted:param:caller_trust",
         kind="param-default",
         value="TrustLevel.LOW",
         rationale=(
@@ -675,7 +675,7 @@ DEFAULTS: list[Default] = [
         location="src/mcp_guard/gateway.py",
     ),
     Default(
-        id="gateway:Gateway.call_tool:param:input_trust",
+        id="gateway:Gateway._call_tool_admitted:param:input_trust",
         kind="param-default",
         value="InputTrust.UNTRUSTED",
         rationale=(
@@ -2623,7 +2623,7 @@ DEFAULTS: list[Default] = [
     ),
     # --- gateway.py identity seam (rat #70) ------------------------------
     Default(
-        id="gateway:Gateway.call_tool:except:ScopeExpiredError",
+        id="gateway:Gateway._call_tool_admitted:except:ScopeExpiredError",
         kind="except-path",
         value="ScopeExpiredError",
         rationale=(
@@ -2634,7 +2634,7 @@ DEFAULTS: list[Default] = [
         location="src/mcp_guard/gateway.py",
     ),
     Default(
-        id="gateway:Gateway.call_tool:except:ScopeDeniedError",
+        id="gateway:Gateway._call_tool_admitted:except:ScopeDeniedError",
         kind="except-path",
         value="ScopeDeniedError",
         rationale=(
@@ -2646,7 +2646,7 @@ DEFAULTS: list[Default] = [
         location="src/mcp_guard/gateway.py",
     ),
     Default(
-        id="gateway:Gateway.call_tool:except:CredentialError",
+        id="gateway:Gateway._call_tool_admitted:except:CredentialError",
         kind="except-path",
         value="CredentialError",
         rationale=(
@@ -3779,7 +3779,7 @@ DEFAULTS: list[Default] = [
         location="src/mcp_guard/cli.py",
     ),
     Default(
-        id="gateway:Gateway.call_tool:except:Exception",
+        id="gateway:Gateway._call_tool_admitted:except:Exception",
         kind="except-path",
         value="Exception",
         rationale=(
@@ -3792,7 +3792,7 @@ DEFAULTS: list[Default] = [
         location="src/mcp_guard/gateway.py",
     ),
     Default(
-        id="gateway:Gateway.call_tool:except:IdempotencyError",
+        id="gateway:Gateway._call_tool_admitted:except:IdempotencyError",
         kind="except-path",
         value="IdempotencyError",
         rationale=(
@@ -3883,6 +3883,63 @@ DEFAULTS: list[Default] = [
             "every other state is left untouched."
         ),
         location="src/mcp_guard/idempotency.py",
+    ),
+    # --- backpressure.py + gateway admission (rat #106) ------------------
+    Default(
+        id="gateway:GatewayPolicy.from_mapping:backpressure",
+        kind="dict-fallback",
+        value="{}",
+        rationale=(
+            "A policy file may omit 'backpressure': the shipped "
+            "admission bound applies. Omission never disables "
+            "admission control or makes intake unbounded."
+        ),
+        location="src/mcp_guard/gateway.py",
+    ),
+    Default(
+        id="backpressure:BackpressurePolicy.from_mapping:max_in_flight",
+        kind="dict-fallback",
+        value="_DEFAULT_MAX_IN_FLIGHT",
+        rationale=(
+            "A backpressure policy without 'max_in_flight' takes the "
+            "shipped in-flight bound; at the bound new calls are "
+            "refused REJECTED_OVERFLOW at submit time instead of "
+            "queueing into a timeout that could pass unexamined."
+        ),
+        location="src/mcp_guard/backpressure.py",
+    ),
+    Default(
+        id="gateway:Gateway.call_tool:param:caller_trust",
+        kind="param-default",
+        value="TrustLevel.LOW",
+        rationale=(
+            "Least privilege at the admission wrapper, same as the "
+            "admitted path: an undeclared caller is LOW, never root, "
+            "including on a refused-overflow call's audit event."
+        ),
+        location="src/mcp_guard/gateway.py",
+    ),
+    Default(
+        id="gateway:Gateway.call_tool:param:input_trust",
+        kind="param-default",
+        value="InputTrust.UNTRUSTED",
+        rationale=(
+            "Fail-closed provenance at the admission wrapper, same "
+            "as the admitted path: undeclared input origin is "
+            "UNTRUSTED, never trusted by omission."
+        ),
+        location="src/mcp_guard/gateway.py",
+    ),
+    Default(
+        id="cli:_handle_gateway_line:except:IntakeOverflowError",
+        kind="except-path",
+        value="IntakeOverflowError",
+        rationale=(
+            "Intake saturation refuses one gateway line with an "
+            "overflow marker and the 503 problem, never the session "
+            "and never a result: block-with-signal, retry later."
+        ),
+        location="src/mcp_guard/cli.py",
     ),
     # --- safety_outcomes.py + cli safety-eval (rat #85) -------------------
     Default(
