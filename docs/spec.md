@@ -2164,6 +2164,49 @@ short oscillations, because a suppression window is a hiding window.
 Session scope here is the set of clauses in force, not the
 permission scope of `identity.py`.
 
+## Bounded Intake Backpressure (rat #106)
+
+`src/mcp_guard/backpressure.py` bounds gateway intake admission.
+Source: Distributed AI ch.9 backpressure section, as recorded in the
+issue (established mechanism, fail-closed port is adaptation). A guard
+is fail-closed, so traffic it does not examine must not pass; an
+unbounded intake under flood converts saturation into caller timeouts,
+and timeout handling is where unexamined passage sneaks in.
+
+- `Gateway.call_tool` is synchronous, so the bound is on calls in
+  flight (being examined) at once, not on a queue: at most
+  `backpressure.max_in_flight` (policy file section `backpressure`,
+  shipped default 64, omission never disables the bound). Admission
+  is non-blocking and runs before every request check.
+- A call submitted at capacity is refused at submit time with the
+  typed `REJECTED_OVERFLOW` outcome (`IntakeOverflowError`, RFC 9457
+  problem, status 503, depth + capacity only, never content). The
+  transport is never called and no content verdict is minted for a
+  refused call. The CLI gateway line carries `overflow: true` and
+  deliberately no `denied` marker; integrations treat it as block-with-signal and may
+  retry later, never as passage.
+- Accounting reconciles at every instant
+  (`Gateway.admission_snapshot`): `submitted == examined +
+  rejected_overflow` and `examined == completed + in_flight`. An
+  admitted call releases its slot in a `finally`, so denials and
+  transport failures cannot leak capacity; a double release raises.
+  Saturation is a logged security event: the first refusal of
+  each saturation episode and every hundredth refusal within it
+  record a `backpressure` audit event (outcome, depth, capacity,
+  cumulative rejected total, episode count, episode refusal rate
+  per second), so a flood is
+  visible as an attack pattern, not absorbed as latency, and a
+  sustained flood cannot grow audit memory per refusal (an
+  oscillating load that ends and restarts episodes logs once per
+  episode, like every other gateway audit event class). Exact
+  counts always live in the admission snapshot.
+- Boundaries, deliberate: the bound is per gateway instance,
+  in-process; it does not coordinate across replicas. Examined means
+  admitted into examination, not allowed -- later gates still deny.
+  A nested call on the same gateway at capacity is refused, never
+  deadlocked. The default capacity is a declared calibration, not a
+  measurement; operators set it from their own concurrency shape.
+
 ## Payload Taxonomy
 
 ### Shell Injection (`shell_injection`)

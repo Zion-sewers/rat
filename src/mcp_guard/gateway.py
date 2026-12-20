@@ -52,6 +52,15 @@ It enforces three properties from the source
    has no serving tokenizer, so the numbers are this unit's
    calibration, not a tokenizer measurement.
 
+8. Bounded intake admission (rat #106): at most
+   ``backpressure.max_in_flight`` calls are examined at once. A call
+   submitted at capacity is refused at submit time with the typed
+   REJECTED_OVERFLOW outcome (503, depth + capacity only) -- never
+   queued, so it cannot time out into unexamined passage. Every
+   submission terminates as examined or rejected-overflow, and the
+   accounting reconciles at every instant
+   (``Gateway.admission_snapshot``).
+
 Deliberate boundaries (not hidden):
 - The gateway enforces policy over the caller's DECLARED trust level. MCP
   tools/call carries no caller identity, so the gateway cannot authenticate
@@ -94,12 +103,22 @@ from __future__ import annotations
 import json
 import math
 import re
+import threading
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from enum import Enum
 from typing import Any, Protocol, cast
 
+from .backpressure import (
+    AdmissionOutcome,
+    AdmissionSnapshot,
+    AdmissionTicket,
+    BackpressurePolicy,
+    BoundedIntake,
+    IntakeOverflowError,
+    OverflowRejection,
+)
 from .calibration import CalibrationPolicy, Disposition
 from .concealment import (
     ConcealmentBlockedError,
@@ -154,8 +173,11 @@ from .trust_scanner import (
 )
 
 __all__ = [
+    "AdmissionOutcome",
+    "AdmissionSnapshot",
     "AuditEvent",
     "AuditKind",
+    "BackpressurePolicy",
     "ConcealmentBlockedError",
     "ConcealmentPolicy",
     "ConcealmentScanner",
@@ -174,6 +196,7 @@ __all__ = [
     "InboundScanner",
     "IntakeErrorCode",
     "IntakeFailure",
+    "IntakeOverflowError",
     "IntakePolicy",
     "NormalizedIntake",
     "PiiKind",
@@ -634,6 +657,7 @@ class AuditKind(str, Enum):
     CONCEALMENT_SCAN = "concealment_scan"
     INTAKE = "intake"
     IDEMPOTENCY = "idempotency"
+    BACKPRESSURE = "backpressure"
 
 
 @dataclass(frozen=True)
@@ -725,8 +749,19 @@ class AuditEvent:
     intake_truncated_fields: tuple[str, ...] = ()
     idempotency_outcome: str | None = None
     idempotency_key_fingerprint: str | None = None
+    backpressure_outcome: str | None = None
+    backpressure_depth: int | None = None
+    backpressure_capacity: int | None = None
+    backpressure_rejected_total: int | None = None
+    backpressure_episode_rejected: int | None = None
+    backpressure_rate_per_s: float | None = None
 
     def __post_init__(self) -> None:
+        if self.backpressure_outcome is not None and self.backpressure_outcome not in (
+            AdmissionOutcome.EXAMINED.value,
+            AdmissionOutcome.REJECTED_OVERFLOW.value,
+        ):
+            raise ValueError("audit backpressure_outcome must be an AdmissionOutcome value or None")
         if self.scan_disposition is not None and not isinstance(self.scan_disposition, Disposition):
             raise TypeError("audit scan_disposition must be a Disposition or None")
         if self.scan_reasoning_verdict is not None and not isinstance(
@@ -801,6 +836,18 @@ class AuditEvent:
             data["idempotency_outcome"] = self.idempotency_outcome
         if self.idempotency_key_fingerprint is not None:
             data["idempotency_key_fingerprint"] = self.idempotency_key_fingerprint
+        if self.backpressure_outcome is not None:
+            data["backpressure_outcome"] = self.backpressure_outcome
+        if self.backpressure_depth is not None:
+            data["backpressure_depth"] = self.backpressure_depth
+        if self.backpressure_capacity is not None:
+            data["backpressure_capacity"] = self.backpressure_capacity
+        if self.backpressure_rejected_total is not None:
+            data["backpressure_rejected_total"] = self.backpressure_rejected_total
+        if self.backpressure_episode_rejected is not None:
+            data["backpressure_episode_rejected"] = self.backpressure_episode_rejected
+        if self.backpressure_rate_per_s is not None:
+            data["backpressure_rate_per_s"] = self.backpressure_rate_per_s
         return data
 
 
@@ -810,9 +857,14 @@ class GatewayAuditLog:
     def __init__(self) -> None:
         self._events: list[AuditEvent] = []
         self._seq = 0
+        # Admission (rat #106) sanctions concurrent in-flight calls;
+        # sequence assignment and append must be atomic or concurrent
+        # events duplicate seq numbers and corrupt audit ordering.
+        self._lock = threading.Lock()
 
     def __len__(self) -> int:
-        return len(self._events)
+        with self._lock:
+            return len(self._events)
 
     def record(
         self,
@@ -847,6 +899,93 @@ class GatewayAuditLog:
         intake_truncated_fields: tuple[str, ...] = (),
         idempotency_outcome: str | None = None,
         idempotency_key_fingerprint: str | None = None,
+        backpressure_outcome: str | None = None,
+        backpressure_depth: int | None = None,
+        backpressure_capacity: int | None = None,
+        backpressure_rejected_total: int | None = None,
+        backpressure_episode_rejected: int | None = None,
+        backpressure_rate_per_s: float | None = None,
+    ) -> AuditEvent:
+        with self._lock:
+            return self._record_locked(
+                kind,
+                tool_name,
+                caller_trust,
+                target_trust,
+                token_kinds=token_kinds,
+                token_count=token_count,
+                request_id=request_id,
+                approver=approver,
+                identity=identity,
+                scan_tier=scan_tier,
+                scan_score=scan_score,
+                scan_routing=scan_routing,
+                scan_rules=scan_rules,
+                scan_semantic_score=scan_semantic_score,
+                scan_semantic_review=scan_semantic_review,
+                scan_semantic_calls=scan_semantic_calls,
+                scan_semantic_cache_hit=scan_semantic_cache_hit,
+                scan_confidence=scan_confidence,
+                scan_disposition=scan_disposition,
+                scan_reasoning_verdict=scan_reasoning_verdict,
+                concealment_technique=concealment_technique,
+                concealment_rules=concealment_rules,
+                concealment_ratio=concealment_ratio,
+                concealment_off_graph=concealment_off_graph,
+                intake_outcome=intake_outcome,
+                intake_policy_tag=intake_policy_tag,
+                intake_error_code=intake_error_code,
+                intake_truncated=intake_truncated,
+                intake_truncated_fields=intake_truncated_fields,
+                idempotency_outcome=idempotency_outcome,
+                idempotency_key_fingerprint=idempotency_key_fingerprint,
+                backpressure_outcome=backpressure_outcome,
+                backpressure_depth=backpressure_depth,
+                backpressure_capacity=backpressure_capacity,
+                backpressure_rejected_total=backpressure_rejected_total,
+                backpressure_episode_rejected=backpressure_episode_rejected,
+                backpressure_rate_per_s=backpressure_rate_per_s,
+            )
+
+    def _record_locked(
+        self,
+        kind: AuditKind,
+        tool_name: str,
+        caller_trust: TrustLevel,
+        target_trust: TrustLevel,
+        token_kinds: tuple[str, ...] = (),
+        token_count: int = 0,
+        request_id: int | str | None = None,
+        approver: str | None = None,
+        identity: str | None = None,
+        scan_tier: str | None = None,
+        scan_score: float | None = None,
+        scan_routing: str | None = None,
+        scan_rules: tuple[str, ...] = (),
+        scan_semantic_score: float | None = None,
+        scan_semantic_review: str | None = None,
+        scan_semantic_calls: int | None = None,
+        scan_semantic_cache_hit: bool | None = None,
+        scan_confidence: float | None = None,
+        scan_disposition: Disposition | None = None,
+        scan_reasoning_verdict: bool | None = None,
+        concealment_technique: str | None = None,
+        concealment_rules: tuple[str, ...] = (),
+        concealment_ratio: float | None = None,
+        concealment_off_graph: tuple[str, ...] = (),
+        intake_outcome: str | None = None,
+        intake_policy_tag: str | None = None,
+        intake_error_code: str | None = None,
+        intake_truncated: bool | None = None,
+        intake_truncated_fields: tuple[str, ...] = (),
+        idempotency_outcome: str | None = None,
+        idempotency_key_fingerprint: str | None = None,
+        backpressure_outcome: str | None = None,
+        backpressure_depth: int | None = None,
+        backpressure_capacity: int | None = None,
+        backpressure_rejected_total: int | None = None,
+        backpressure_episode_rejected: int | None = None,
+        backpressure_rate_per_s: float | None = None,
     ) -> AuditEvent:
         self._seq += 1
         event = AuditEvent(
@@ -883,15 +1022,23 @@ class GatewayAuditLog:
             intake_truncated_fields=intake_truncated_fields,
             idempotency_outcome=idempotency_outcome,
             idempotency_key_fingerprint=idempotency_key_fingerprint,
+            backpressure_outcome=backpressure_outcome,
+            backpressure_depth=backpressure_depth,
+            backpressure_capacity=backpressure_capacity,
+            backpressure_rejected_total=backpressure_rejected_total,
+            backpressure_episode_rejected=backpressure_episode_rejected,
+            backpressure_rate_per_s=backpressure_rate_per_s,
         )
         self._events.append(event)
         return event
 
     def events(self) -> tuple[AuditEvent, ...]:
-        return tuple(self._events)
+        with self._lock:
+            return tuple(self._events)
 
     def to_json(self) -> list[JsonDict]:
-        return [e.to_dict() for e in self._events]
+        with self._lock:
+            return [e.to_dict() for e in self._events]
 
 
 @dataclass(frozen=True)
@@ -940,6 +1087,11 @@ class GatewayPolicy:
     source of truth, never duplicated); only the floor is set here.
     The floor is the knob the threshold sweep informs: sweep it, then
     apply what the eval finds by setting it here.
+
+    ``backpressure`` (rat #106) is the bounded intake admission
+    policy: at most ``max_in_flight`` calls examined at once, overflow
+    refused at submit time with REJECTED_OVERFLOW. Omission takes the
+    shipped bound; there is no unbounded setting.
     """
 
     tools: Mapping[str, TrustLevel] = field(default_factory=dict)
@@ -950,6 +1102,7 @@ class GatewayPolicy:
     intake: IntakePolicy = field(default_factory=IntakePolicy)
     calibration: CalibrationPolicy = field(default_factory=CalibrationPolicy)
     idempotency: IdempotencyPolicy = field(default_factory=IdempotencyPolicy)
+    backpressure: BackpressurePolicy = field(default_factory=BackpressurePolicy)
 
     def __post_init__(self) -> None:
         """Reject dead mutating_tools entries on EVERY construction path
@@ -996,6 +1149,8 @@ class GatewayPolicy:
             )
         if not isinstance(self.idempotency, IdempotencyPolicy):
             raise TypeError("gateway policy 'idempotency' must be an IdempotencyPolicy")
+        if not isinstance(self.backpressure, BackpressurePolicy):
+            raise TypeError("gateway policy 'backpressure' must be a BackpressurePolicy")
         for name in sorted(self.mutating_tools):
             if self.trust_of(name) is not TrustLevel.HIGH:
                 raise ValueError(
@@ -1107,6 +1262,14 @@ class GatewayPolicy:
         if not isinstance(idempotency_data, Mapping):
             raise TypeError("gateway policy 'idempotency' must be an object")
         idempotency = IdempotencyPolicy.from_mapping(idempotency_data)
+        # Backpressure policy (rat #106): absent means the shipped
+        # admission bound; a present mapping is parsed by the policy
+        # class itself (wrong shapes fail closed there). Omission
+        # never disables admission control.
+        backpressure_data = data.get("backpressure", {})
+        if not isinstance(backpressure_data, Mapping):
+            raise TypeError("gateway policy 'backpressure' must be an object")
+        backpressure = BackpressurePolicy.from_mapping(backpressure_data)
         # Entries are stripped: " delete_record" never matches a tool
         # name and would silently disable escalation for that tool.
         mutating = frozenset(name.strip() for name in mutating_data)
@@ -1124,6 +1287,7 @@ class GatewayPolicy:
             intake=intake,
             calibration=calibration,
             idempotency=idempotency,
+            backpressure=backpressure,
         )
 
 
@@ -1283,6 +1447,10 @@ class Gateway:
         # policy, never evicting. A gateway restart forgets keys --
         # the same lifetime as the PII token map.
         self._idempotency = IdempotencyStore(policy.idempotency)
+        # Bounded intake admission (rat #106): session-scoped like the
+        # idempotency store; a fresh gateway starts with empty
+        # accounting and the policy's declared capacity.
+        self._intake_admission = BoundedIntake(policy.backpressure)
         if identity is not None:
             identity.check_handle()
         self._identity_token = identity.audit_token if identity is not None else None
@@ -1318,6 +1486,16 @@ class Gateway:
     @property
     def idempotency_store(self) -> IdempotencyStore:
         return self._idempotency
+
+    def admission_snapshot(self) -> AdmissionSnapshot:
+        """The intake admission accounting at this instant (rat #106).
+
+        submitted == examined + rejected_overflow and
+        examined == completed + in_flight hold by construction; a
+        saturation flood is visible here and in BACKPRESSURE audit
+        events, never absorbed as latency.
+        """
+        return self._intake_admission.snapshot()
 
     def annotate_tools(self, tools: list[JsonDict]) -> list[JsonDict]:
         """Tool list copies with the gateway-assigned trust level attached
@@ -1366,7 +1544,95 @@ class Gateway:
         metadata: Mapping[str, object] | None = None,
         idempotency_key: str | None = None,
     ) -> JsonDict:
-        """One gated tool call.
+        """One gated tool call, under bounded intake admission (rat #106).
+
+        Admission runs before every request check: a call submitted
+        while ``backpressure.max_in_flight`` calls are already being
+        examined is refused at submit time -- a BACKPRESSURE audit
+        event (outcome + depth + capacity, never content) and
+        :class:`IntakeOverflowError` (REJECTED_OVERFLOW, 503). The
+        transport is never called and no gate verdict is minted for a
+        refused call: saturation cannot decay into unexamined passage,
+        and the refusal grants nothing (it is not an auth bypass, it
+        is the opposite). An admitted call holds its slot for the
+        whole examination and releases it in a ``finally``, so a
+        denial, a transport failure, or a programming error cannot
+        leak capacity. A wrong-type ``caller_trust`` is a programming
+        error, not a submission: it raises before admission and is
+        not counted. Admission never blocks, so a nested call on the
+        same gateway at capacity is refused, never deadlocked.
+        """
+        if not isinstance(caller_trust, TrustLevel):
+            # Invalidate stale response attribution only when no call
+            # is in flight: a programming error (or an overflow
+            # refusal below) must not clobber an admitted call's
+            # last_exchange state under concurrency.
+            def _clear_response_id() -> None:
+                self._last_response_id = None
+
+            self._intake_admission.run_if_idle(_clear_response_id)
+            raise TypeError("caller_trust must be a TrustLevel")
+        admission = self._intake_admission.try_admit()
+        if isinstance(admission, OverflowRejection):
+            # Aggregated saturation logging: the first refusal of
+            # each saturation episode and every hundredth refusal
+            # within it record a BACKPRESSURE event carrying depth,
+            # capacity, cumulative total, episode count, and the
+            # episode refusal rate. A later episode logs immediately
+            # however large the cumulative total has grown. One
+            # retained event per refusal would let a flood grow
+            # guard memory without bound, converting backpressure
+            # into the DoS. Exact counts always live in
+            # admission_snapshot(). Name tokenization runs only
+            # inside the logging branch: a refusal that records
+            # nothing does no work on attacker-controlled input.
+            if admission.first_in_episode or admission.episode_rejected % 100 == 0:
+                stripped_name = tool_name.strip() if isinstance(tool_name, str) else ""
+                if stripped_name:
+                    log_tool_name, _ = self._tokenizer.tokenize_text(stripped_name)
+                    target = self._policy.trust_of(stripped_name)
+                else:
+                    log_tool_name = "unknown"
+                    target = TrustLevel.LOW
+                self._audit.record(
+                    AuditKind.BACKPRESSURE,
+                    log_tool_name,
+                    caller_trust,
+                    target,
+                    identity=self._identity_token,
+                    backpressure_outcome=AdmissionOutcome.REJECTED_OVERFLOW.value,
+                    backpressure_depth=admission.depth,
+                    backpressure_capacity=admission.capacity,
+                    backpressure_rejected_total=admission.rejected_total,
+                    backpressure_episode_rejected=admission.episode_rejected,
+                    backpressure_rate_per_s=round(admission.episode_rate_per_s, 3),
+                )
+            raise IntakeOverflowError(admission)
+        ticket: AdmissionTicket = admission
+        try:
+            return self._call_tool_admitted(
+                tool_name,
+                arguments,
+                caller_trust=caller_trust,
+                input_trust=input_trust,
+                approval=approval,
+                metadata=metadata,
+                idempotency_key=idempotency_key,
+            )
+        finally:
+            ticket.release()
+
+    def _call_tool_admitted(
+        self,
+        tool_name: str,
+        arguments: JsonDict,
+        caller_trust: TrustLevel = TrustLevel.LOW,
+        input_trust: InputTrust = InputTrust.UNTRUSTED,
+        approval: SecondApproval | None = None,
+        metadata: Mapping[str, object] | None = None,
+        idempotency_key: str | None = None,
+    ) -> JsonDict:
+        """One admitted gated tool call (see call_tool for admission).
 
         Intake normalization (rat #76) runs FIRST among the request
         checks, before the identity check, the trust check, and the

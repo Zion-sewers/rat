@@ -13,6 +13,7 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import cast
 
+from .backpressure import IntakeOverflowError
 from .calibration import (
     CalibrationCase,
     CalibrationPolicy,
@@ -1137,6 +1138,27 @@ def _handle_gateway_line(session: _GatewaySession, line: str) -> None:
             metadata,
             idempotency_key,
         )
+    except IntakeOverflowError as e:
+        # Intake saturation (rat #106) refuses one call, never the
+        # session: the line carries an explicit overflow
+        # marker and the 503 problem, so a consumer can tell
+        # block-with-signal from a content verdict and retry later.
+        # It is never a result and never passage.
+        print(
+            json.dumps(
+                {
+                    "tool": log_tool,
+                    "overflow": True,
+                    "reason": _log_tokenizer.tokenize_text(str(e))[0],
+                    "problem": e.problem.to_dict(),
+                    "rejection": e.rejection.message if e.rejection else None,
+                    "audit": session.lifecycle.gateway_audit_log(task_id, server).to_json()[
+                        gw_before:
+                    ],
+                }
+            )
+        )
+        return
     except (
         TrustDeniedError,
         EscalationRequiredError,
