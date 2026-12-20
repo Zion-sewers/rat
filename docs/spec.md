@@ -2195,8 +2195,10 @@ and timeout handling is where unexamined passage sneaks in.
   record a `backpressure` audit event (outcome, depth, capacity,
   cumulative rejected total, episode count, episode refusal rate
   per second), so a flood is
-  visible as an attack pattern, not absorbed as latency, and the
-  refusal path cannot grow audit memory without bound. Exact
+  visible as an attack pattern, not absorbed as latency, and a
+  sustained flood cannot grow audit memory per refusal (an
+  oscillating load that ends and restarts episodes logs once per
+  episode, like every other gateway audit event class). Exact
   counts always live in the admission snapshot.
 - Boundaries, deliberate: the bound is per gateway instance,
   in-process; it does not coordinate across replicas. Examined means
