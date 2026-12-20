@@ -49,7 +49,8 @@ real concurrency sets it from their own load shape.
 from __future__ import annotations
 
 import threading
-from collections.abc import Mapping
+import time
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from enum import Enum
 from typing import Self
@@ -167,6 +168,9 @@ class OverflowRejection:
     depth: int
     capacity: int
     rejected_total: int = 1
+    episode_rejected: int = 1
+    episode_rate_per_s: float = 0.0
+    first_in_episode: bool = True
 
     def __post_init__(self) -> None:
         if self.outcome is not AdmissionOutcome.REJECTED_OVERFLOW:
@@ -176,6 +180,12 @@ class OverflowRejection:
                 f"overflow depth {self.depth} must equal capacity {self.capacity}: "
                 "a rejection below capacity is a lost admission, not saturation"
             )
+        if self.rejected_total < 1 or self.episode_rejected < 1:
+            raise ValueError("overflow rejected counts must be >= 1")
+        if self.episode_rejected > self.rejected_total:
+            raise ValueError("episode rejected count cannot exceed the cumulative total")
+        if self.episode_rate_per_s < 0:
+            raise ValueError("episode rate must be >= 0")
 
 
 class IntakeOverflowError(ProblemError):
@@ -205,6 +215,8 @@ class IntakeOverflowError(ProblemError):
                 extensions=(
                     ("depth", rejection.depth),
                     ("capacity", rejection.capacity),
+                    ("episode_rejected", rejection.episode_rejected),
+                    ("episode_rate_per_s", f"{rejection.episode_rate_per_s:.3f}"),
                     ("outcome", AdmissionOutcome.REJECTED_OVERFLOW.value),
                 ),
             ),
@@ -242,6 +254,12 @@ class AdmissionTicket:
             self._intake._live.discard(self)
             self._intake._in_flight -= 1
             self._intake._completed += 1
+            if self._intake._in_flight < self._intake.capacity:
+                # Saturation episode ends when a slot frees; the next
+                # refusal starts a new episode and logs immediately,
+                # however large the cumulative total has grown.
+                self._intake._episode_active = False
+                self._intake._episode_rejected = 0
 
     def __enter__(self) -> Self:
         return self
@@ -260,10 +278,16 @@ class BoundedIntake:
     into unexamined passage.
     """
 
-    def __init__(self, policy: BackpressurePolicy) -> None:
+    def __init__(
+        self, policy: BackpressurePolicy, clock: Callable[[], float] | None = None
+    ) -> None:
         if not isinstance(policy, BackpressurePolicy):
             raise TypeError(f"bounded intake needs a BackpressurePolicy, got {policy!r}")
         self._policy = policy
+        self._clock = clock if clock is not None else time.monotonic
+        self._episode_active = False
+        self._episode_rejected = 0
+        self._episode_started_at = 0.0
         self._lock = threading.Lock()
         self._mint = object()
         self._live: set[AdmissionTicket] = set()
@@ -287,11 +311,22 @@ class BoundedIntake:
             self._submitted += 1
             if self._in_flight >= self._policy.max_in_flight:
                 self._rejected_overflow += 1
+                now = self._clock()
+                first = not self._episode_active
+                if first:
+                    self._episode_active = True
+                    self._episode_rejected = 0
+                    self._episode_started_at = now
+                self._episode_rejected += 1
+                elapsed = max(now - self._episode_started_at, 1e-9)
                 return OverflowRejection(
                     outcome=AdmissionOutcome.REJECTED_OVERFLOW,
                     depth=self._in_flight,
                     capacity=self._policy.max_in_flight,
                     rejected_total=self._rejected_overflow,
+                    episode_rejected=self._episode_rejected,
+                    episode_rate_per_s=self._episode_rejected / elapsed,
+                    first_in_episode=first,
                 )
             self._examined += 1
             self._in_flight += 1
@@ -299,6 +334,21 @@ class BoundedIntake:
             ticket = AdmissionTicket(self, self._mint)
             self._live.add(ticket)
             return ticket
+
+    def run_if_idle(self, fn: Callable[[], None]) -> bool:
+        """Run ``fn`` atomically iff no call is in flight.
+
+        The check and the callback hold the admission lock, and
+        admission increments ``in_flight`` under the same lock, so a
+        call admitted concurrently either blocks the callback
+        (in_flight > 0) or is admitted strictly after it. No
+        check-then-act window.
+        """
+        with self._lock:
+            if self._in_flight != 0:
+                return False
+            fn()
+            return True
 
     def snapshot(self) -> AdmissionSnapshot:
         with self._lock:
