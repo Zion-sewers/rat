@@ -110,6 +110,14 @@ class BackpressurePolicy:
         """
         if not isinstance(data, Mapping):
             raise TypeError("backpressure policy must be an object")
+        unknown = sorted(set(data) - {"max_in_flight"})
+        if unknown:
+            # A misspelled capacity key must fail closed, never fall
+            # back to the shipped bound while the operator believes
+            # their declared bound is enforced.
+            raise ValueError(
+                f"backpressure policy has unknown keys {unknown}: expected only 'max_in_flight'"
+            )
         raw = data.get("max_in_flight", _DEFAULT_MAX_IN_FLIGHT)
         if isinstance(raw, bool) or not isinstance(raw, int):
             raise TypeError(f"backpressure 'max_in_flight' must be an int, got {raw!r}")
@@ -147,11 +155,18 @@ class AdmissionSnapshot:
 
 @dataclass(frozen=True)
 class OverflowRejection:
-    """A refused submission: depth and capacity only, never content."""
+    """A refused submission: depth, capacity, cumulative total.
+
+    Never content. ``rejected_total`` is the intake's cumulative
+    overflow count including this refusal, so an aggregated audit
+    trail (first refusal, then every hundredth) still reconciles
+    against the exact snapshot counters.
+    """
 
     outcome: AdmissionOutcome
     depth: int
     capacity: int
+    rejected_total: int = 1
 
     def __post_init__(self) -> None:
         if self.outcome is not AdmissionOutcome.REJECTED_OVERFLOW:
@@ -199,25 +214,32 @@ class IntakeOverflowError(ProblemError):
 class AdmissionTicket:
     """One held admission slot. Release exactly once, loudly.
 
-    A double release would inflate capacity past the declared bound,
-    so it raises instead of silently succeeding.
+    Minted only by :meth:`BoundedIntake.try_admit`: construction
+    requires the intake's private mint token, and release verifies
+    the ticket is in the intake's live set. A forged or replayed
+    ticket therefore cannot decrement ``in_flight`` and inflate
+    capacity past the declared bound. A double release raises
+    instead of silently succeeding.
     """
 
     __slots__ = ("_intake", "_released", "outcome")
 
-    def __init__(self, intake: BoundedIntake) -> None:
+    def __init__(self, intake: BoundedIntake, mint: object) -> None:
+        if mint is not intake._mint:
+            raise TypeError("admission tickets are minted by BoundedIntake.try_admit only")
         self._intake = intake
         self._released = False
         self.outcome = AdmissionOutcome.EXAMINED
 
     def release(self) -> None:
         with self._intake._lock:
-            if self._released:
+            if self._released or self not in self._intake._live:
                 raise RuntimeError(
-                    "admission ticket released twice: capacity would inflate "
-                    "past the declared bound"
+                    "admission ticket released twice or never admitted: "
+                    "capacity would inflate past the declared bound"
                 )
             self._released = True
+            self._intake._live.discard(self)
             self._intake._in_flight -= 1
             self._intake._completed += 1
 
@@ -243,6 +265,8 @@ class BoundedIntake:
             raise TypeError(f"bounded intake needs a BackpressurePolicy, got {policy!r}")
         self._policy = policy
         self._lock = threading.Lock()
+        self._mint = object()
+        self._live: set[AdmissionTicket] = set()
         self._submitted = 0
         self._examined = 0
         self._rejected_overflow = 0
@@ -267,11 +291,14 @@ class BoundedIntake:
                     outcome=AdmissionOutcome.REJECTED_OVERFLOW,
                     depth=self._in_flight,
                     capacity=self._policy.max_in_flight,
+                    rejected_total=self._rejected_overflow,
                 )
             self._examined += 1
             self._in_flight += 1
             self._peak_in_flight = max(self._peak_in_flight, self._in_flight)
-            return AdmissionTicket(self)
+            ticket = AdmissionTicket(self, self._mint)
+            self._live.add(ticket)
+            return ticket
 
     def snapshot(self) -> AdmissionSnapshot:
         with self._lock:
