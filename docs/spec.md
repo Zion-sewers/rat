@@ -2190,9 +2190,11 @@ and timeout handling is where unexamined passage sneaks in.
   rejected_overflow` and `examined == completed + in_flight`. An
   admitted call releases its slot in a `finally`, so denials and
   transport failures cannot leak capacity; a double release raises.
-  Saturation is a logged security event: the first refusal and
-  every hundredth record a `backpressure` audit event (outcome,
-  depth, capacity, cumulative rejected total), so a flood is
+  Saturation is a logged security event: the first refusal of
+  each saturation episode and every hundredth refusal within it
+  record a `backpressure` audit event (outcome, depth, capacity,
+  cumulative rejected total, episode count, episode refusal rate
+  per second), so a flood is
   visible as an attack pattern, not absorbed as latency, and the
   refusal path cannot grow audit memory without bound. Exact
   counts always live in the admission snapshot.
