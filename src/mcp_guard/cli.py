@@ -1140,7 +1140,7 @@ def _handle_gateway_line(session: _GatewaySession, line: str) -> None:
         )
     except IntakeOverflowError as e:
         # Intake saturation (rat #106) refuses one call, never the
-        # session: the line is a denial with an explicit overflow
+        # session: the line carries an explicit overflow
         # marker and the 503 problem, so a consumer can tell
         # block-with-signal from a content verdict and retry later.
         # It is never a result and never passage.
@@ -1148,7 +1148,6 @@ def _handle_gateway_line(session: _GatewaySession, line: str) -> None:
             json.dumps(
                 {
                     "tool": log_tool,
-                    "denied": True,
                     "overflow": True,
                     "reason": _log_tokenizer.tokenize_text(str(e))[0],
                     "problem": e.problem.to_dict(),
