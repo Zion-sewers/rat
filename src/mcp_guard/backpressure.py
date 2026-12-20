@@ -318,14 +318,23 @@ class BoundedIntake:
                     self._episode_rejected = 0
                     self._episode_started_at = now
                 self._episode_rejected += 1
-                elapsed = max(now - self._episode_started_at, 1e-9)
+                elapsed = now - self._episode_started_at
+                # Rate over the episode interval between the first
+                # and current refusal: the first refusal has no
+                # interval yet, so its rate is 0.0 by definition,
+                # never a fabricated clamp artifact.
+                rate = (
+                    (self._episode_rejected - 1) / elapsed
+                    if elapsed > 0 and self._episode_rejected > 1
+                    else 0.0
+                )
                 return OverflowRejection(
                     outcome=AdmissionOutcome.REJECTED_OVERFLOW,
                     depth=self._in_flight,
                     capacity=self._policy.max_in_flight,
                     rejected_total=self._rejected_overflow,
                     episode_rejected=self._episode_rejected,
-                    episode_rate_per_s=self._episode_rejected / elapsed,
+                    episode_rate_per_s=rate,
                     first_in_episode=first,
                 )
             self._examined += 1
