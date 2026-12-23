@@ -259,15 +259,21 @@ def test_batch_cap_refuses_instead_of_truncating() -> None:
         reconcile_batch([_doc(), _doc(), _doc()], policy)
 
 
-def test_cli_example_releases(capsys: pytest.CaptureFixture[str]) -> None:
-    main(["reconcile", "--documents", str(EXAMPLE)])
+def test_cli_example_partitions_released_and_quarantined(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # The shipped example shows both outcomes: two released documents
+    # and one arithmetic quarantine, so per-source rates are visible.
+    with pytest.raises(SystemExit) as quarantined:
+        main(["reconcile", "--documents", str(EXAMPLE)])
+    assert quarantined.value.code == 1
     payload = json.loads(capsys.readouterr().out)
-    assert payload["passed"] is True
+    assert payload["passed"] is False
+    assert payload["total"] == 3
     assert payload["released"] == 2
-    assert {s["source"] for s in payload["sources"]} == {
-        "vendor-a/invoice-v3",
-        "vendor-b/manifest-v1",
-    }
+    assert payload["quarantined"] == 1
+    rates = {s["source"]: s["pass_rate"] for s in payload["sources"]}
+    assert rates == {"vendor-a/invoice-v3": 1.0, "vendor-b/manifest-v1": 0.5}
 
 
 def test_cli_quarantine_exits_one_and_names_check(
@@ -463,3 +469,157 @@ def test_lone_surrogate_source_quarantines() -> None:
     doc = _doc()
     doc["source"] = "vendor-\ud800"
     assert CheckCode.FORMAT_SOURCE in _checks(reconcile_document(doc, POLICY))
+
+
+def test_forged_verdict_quarantines_instead_of_releasing() -> None:
+    # The batch seam must not confuse an asserted verdict with a
+    # checked one: only module-minted verdicts pass through.
+    forged = DocumentVerdict(document_id="INV-9999", source="vendor-a/invoice-v3", failures=())
+    report = reconcile_batch([forged], POLICY)
+    assert report.released == 0
+    assert report.quarantined == 1
+    assert not report.passed
+    minted = reconcile_batch([unparseable_line_verdict(1), _doc()], POLICY)
+    assert minted.total == 2
+    assert minted.released == 1
+    assert minted.quarantined == 1
+
+
+def test_hostile_document_id_pattern_is_policy_error_not_crash(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # OverflowError and RecursionError from re.compile must surface as
+    # a policy ValueError (CLI exit 2), never a traceback at exit 1.
+    for pattern in ("a{999999999999}", "(" * 500 + "a" + ")" * 500, "a" * 300):
+        with pytest.raises(ValueError):
+            ReconciliationPolicy(document_id_pattern=pattern)
+    batch = tmp_path / "docs.jsonl"
+    batch.write_text(json.dumps(_doc()) + "\n", encoding="utf-8")
+    with pytest.raises(SystemExit) as bad_pattern:
+        main(
+            [
+                "reconcile",
+                "--documents",
+                str(batch),
+                "--document-id-pattern",
+                "a{999999999999}",
+            ]
+        )
+    assert bad_pattern.value.code == 2
+    capsys.readouterr()
+
+
+def test_unknown_source_bucket_cannot_be_claimed_by_a_document() -> None:
+    doc = _doc()
+    doc["source"] = "<unknown>"
+    verdict = reconcile_document(doc, POLICY)
+    assert not verdict.released
+    assert CheckCode.FORMAT_SOURCE in _checks(verdict)
+
+
+def test_blank_line_quarantines_not_drops(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    batch = tmp_path / "docs.jsonl"
+    batch.write_text(json.dumps(_doc()) + "\n\n" + json.dumps(_doc()) + "\n", encoding="utf-8")
+    with pytest.raises(SystemExit) as quarantined:
+        main(["reconcile", "--documents", str(batch)])
+    assert quarantined.value.code == 1
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["total"] == 3
+    assert payload["quarantined"] == 2  # blank line plus duplicate ID
+
+
+def test_non_ascii_digit_money_quarantines() -> None:
+    doc = _doc()
+    doc["total"] = "٢٧.٥٤"  # Arabic-Indic digits: Decimal accepts, format refuses
+    verdict = reconcile_document(doc, POLICY)
+    assert CheckCode.FORMAT_MONEY in _checks(verdict)
+
+
+def test_zero_with_absurd_exponent_quarantines(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    line = json.dumps(_doc()).replace('"0.00"', "0e999999", 1)
+    batch = tmp_path / "docs.jsonl"
+    batch.write_text(line + "\n", encoding="utf-8")
+    with pytest.raises(SystemExit) as quarantined:
+        main(["reconcile", "--documents", str(batch)])
+    assert quarantined.value.code == 1
+    assert json.loads(capsys.readouterr().out)["quarantined"] == 1
+
+
+def test_description_control_characters_quarantine() -> None:
+    doc = _doc()
+    items = copy.deepcopy(doc["line_items"])
+    assert isinstance(items, list)
+    items[0]["description"] = "widget\x07bell"
+    doc["line_items"] = items
+    assert not reconcile_document(doc, POLICY).released
+
+
+def test_unknown_field_failures_are_capped_with_excess_named() -> None:
+    doc = _doc()
+    for index in range(200):
+        doc[f"extra_{index}"] = index
+    verdict = reconcile_document(doc, POLICY)
+    assert not verdict.released
+    unknown = [f for f in verdict.failures if f.check is CheckCode.SCHEMA_UNKNOWN_FIELD]
+    assert len(unknown) == 32
+    assert CheckCode.LIMIT_EXCEEDED in _checks(verdict)
+
+
+def test_cli_over_cap_lines_quarantine_in_aggregate(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    docs = []
+    for index in range(4):
+        doc = _doc()
+        doc["document_id"] = f"INV-300{index}"
+        docs.append(json.dumps(doc))
+    batch = tmp_path / "docs.jsonl"
+    batch.write_text("\n".join(docs) + "\n", encoding="utf-8")
+    with pytest.raises(SystemExit) as quarantined:
+        main(["reconcile", "--documents", str(batch), "--max-documents", "2"])
+    assert quarantined.value.code == 1
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["total"] == 4
+    assert payload["released"] == 2
+    assert payload["overflow_quarantined"] == 2
+    assert payload["quarantined"] == 2
+
+
+def test_cli_oversized_line_quarantines_not_breaks_batch(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    batch = tmp_path / "docs.jsonl"
+    oversized = '{"document_id": "' + "A" * 1_100_000 + '"}'
+    batch.write_text(oversized + "\n" + json.dumps(_doc()) + "\n", encoding="utf-8")
+    with pytest.raises(SystemExit) as quarantined:
+        main(["reconcile", "--documents", str(batch)])
+    assert quarantined.value.code == 1
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["total"] == 2
+    assert payload["released"] == 1
+    assert payload["quarantined"] == 1
+
+
+def test_cli_max_money_decimals_flag_releases_three_decimal_money(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    doc = _doc()
+    doc["line_items"] = [
+        {"quantity": 1, "unit_price": "10.125", "line_total": "10.125"},
+    ]
+    doc["subtotal"] = "10.125"
+    doc["tax"] = "0.000"
+    doc["discount"] = "0.000"
+    doc["total"] = "10.125"
+    batch = tmp_path / "docs.jsonl"
+    batch.write_text(json.dumps(doc) + "\n", encoding="utf-8")
+    with pytest.raises(SystemExit) as quarantined:
+        main(["reconcile", "--documents", str(batch)])
+    assert quarantined.value.code == 1
+    capsys.readouterr()
+    main(["reconcile", "--documents", str(batch), "--max-money-decimals", "3"])
+    assert json.loads(capsys.readouterr().out)["passed"] is True

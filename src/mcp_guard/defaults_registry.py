@@ -4417,13 +4417,27 @@ DEFAULTS: list[Default] = [
     ),
     # --- reconciliation.py + cli reconcile (rat #89) ---------------------
     Default(
-        id="reconciliation:ReconciliationPolicy.__post_init__:except:re.error",
-        kind="except-path",
-        value="re.error",
+        id="reconciliation:reconcile_batch:param:overflow_quarantined",
+        kind="param-default",
+        value="0",
         rationale=(
-            "A document ID pattern that does not compile is a policy "
-            "error raised at construction, so the gate never runs with "
-            "a contract it cannot enforce."
+            "Direct library callers reconcile exactly the items they "
+            "pass; only an ingestion boundary that counted excess "
+            "lines without parsing them declares an overflow, which "
+            "then quarantines in aggregate instead of vanishing."
+        ),
+        location="src/mcp_guard/reconciliation.py",
+    ),
+    Default(
+        id="reconciliation:ReconciliationPolicy.__post_init__:except:(re.error, OverflowError, RecursionError)",
+        kind="except-path",
+        value="(re.error, OverflowError, RecursionError)",
+        rationale=(
+            "A document ID pattern that does not compile, overflows "
+            "the regex compiler, or nests deep enough to exhaust it "
+            "is a policy error raised at construction, so the gate "
+            "never runs with a contract it cannot enforce and a "
+            "broken pattern exits 2 instead of crashing as exit 1."
         ),
         location="src/mcp_guard/reconciliation.py",
     ),

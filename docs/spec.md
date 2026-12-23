@@ -1997,9 +1997,9 @@ money value quarantines, and the CLI parses JSON numbers as Decimal.
 Any failed check quarantines the document with the check and the
 fields named. No field is ever adjusted to make the numbers
 reconcile, and silent field dropping is rejected: unknown fields,
-missing fields, duplicate JSON keys, and unparseable batch lines all
-quarantine instead of being ignored, overwritten, or dropped from the
-accounting. An explicit null is a malformed extraction, not an
+missing fields, duplicate JSON keys, and blank, unparseable, or
+oversized batch lines all quarantine instead of being ignored,
+overwritten, or dropped from the accounting. An explicit null is a malformed extraction, not an
 absent field, and quarantines under its format check; a repeated
 document_id within one batch quarantines the repeat. Amount and
 quantity magnitudes are policy-capped and arithmetic runs at widened
@@ -2008,9 +2008,32 @@ source (vendor/template), so systematic extraction failures surface
 per source instead of averaging away. An empty batch does not pass
 vacuously.
 
+The schema is one declared invoice shape, closed on purpose:
+exactly `document_id`, `source`, `currency`, `order_date`,
+`delivery_date`, `line_items`, `subtotal`, `tax`, `discount`,
+`total` (line items: `quantity`, `unit_price`, `line_total`, optional
+`description` and `currency`), money bounded to
+`max_money_decimals` decimal places (default 2, CLI flag
+`--max-money-decimals`). A document outside that shape quarantines;
+it is never partially trusted. Ingestion streams with a per-line
+byte cap and the batch document cap (`--max-documents`, default
+10000) applied during ingestion, so memory stays bounded regardless
+of file size: blank, unparseable, and oversized lines quarantine
+under the unknown source, lines beyond the cap quarantine in
+aggregate as `overflow_quarantined`, and every line is accounted
+for. Per-source rates group by the `source` string declared inside
+the untrusted extraction, so attribution is only as trustworthy as
+the extractor that wrote it, and the report is a batch snapshot, not
+surveillance over time. Verdicts are minted by the module only; a
+caller-constructed verdict passed to the batch API quarantines as an
+untrusted record.
+
 `mcp-guard reconcile --documents docs/examples/reconciliation.jsonl`
 prints the report and exits 0 released / 1 quarantined / 2 input
-error. Boundary: no document ingestion pipeline, OCR, or extraction
+error; the example batch contains one quarantined document, so it
+exits 1. The report partitions verdicts and does not emit released
+payloads; routing the released subset downstream is the operator's
+step. Boundary: no document ingestion pipeline, OCR, or extraction
 substrate exists in this repo; the CLI is the release boundary an
 operator places between extraction output and downstream systems, and
 wiring it into a specific pipeline is the operator's step. Money

@@ -9,7 +9,7 @@ import logging
 import math
 import sys
 import time
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from dataclasses import replace as _dataclass_replace
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
@@ -560,11 +560,16 @@ def build_parser() -> argparse.ArgumentParser:
         description="Read extracted structured documents (JSONL, one "
         "document per line) and run deterministic reconciliation gates "
         "(rat #89): arithmetic consistency, cross-field coherence, and "
-        "format contracts. Any failure quarantines the document with "
-        "the failed check and fields named; no field is adjusted or "
-        "dropped silently. The report carries the pass/fail rate per "
-        "document source. Exits 1 when any document is quarantined, 2 "
-        "on input errors. An example batch ships at "
+        "format contracts. Each document must carry exactly document_id, "
+        "source, currency, order_date, delivery_date, line_items, "
+        "subtotal, tax, discount, and total; unknown or missing fields "
+        "quarantine. Any failure quarantines the document with the "
+        "failed check and fields named; no field is adjusted or dropped "
+        "silently, and blank, unparseable, oversized, and over-cap lines "
+        "quarantine in the accounting. The report carries the pass/fail "
+        "rate per document source and partitions verdicts; it does not "
+        "emit released payloads. Exits 1 when any document is "
+        "quarantined, 2 on input errors. An example batch ships at "
         "docs/examples/reconciliation.jsonl.",
     )
     reconcile_parser.add_argument(
@@ -579,6 +584,16 @@ def build_parser() -> argparse.ArgumentParser:
     reconcile_parser.add_argument(
         "--document-id-pattern",
         help="Declared document ID pattern, full match (absent: [A-Z0-9][A-Z0-9-]{1,30}[A-Z0-9])",
+    )
+    reconcile_parser.add_argument(
+        "--max-money-decimals",
+        type=int,
+        help="Money decimal-place bound (absent: 2, policy range 0 to 6)",
+    )
+    reconcile_parser.add_argument(
+        "--max-documents",
+        type=int,
+        help="Batch document cap; lines beyond it quarantine in aggregate (absent: 10000)",
     )
 
     cross_parser = sub.add_parser(
@@ -2484,14 +2499,47 @@ def _parse_document_line(line: str) -> object:
     )
 
 
+# One extracted document per line; a line beyond this byte cap is a
+# malformed extraction, quarantined without materializing it. The cap
+# bounds ingestion memory at the release boundary: the file is
+# streamed, never read whole.
+_MAX_RECONCILE_LINE_BYTES = 1_000_000
+
+
+def _bounded_document_lines(path: str) -> Iterator[tuple[int, bytes | None]]:
+    """Yield (line number, raw line) streaming; None marks an oversized line."""
+    with open(path, "rb") as handle:
+        number = 0
+        while True:
+            chunk = handle.readline(_MAX_RECONCILE_LINE_BYTES + 2)
+            if not chunk:
+                return
+            number += 1
+            if len(chunk) > _MAX_RECONCILE_LINE_BYTES and not chunk.endswith(b"\n"):
+                # Drain the rest of the oversized line in bounded
+                # chunks; the line quarantines, the batch continues.
+                while True:
+                    rest = handle.readline(65536)
+                    if not rest or rest.endswith(b"\n"):
+                        break
+                yield number, None
+            else:
+                yield number, chunk
+
+
 def _run_reconcile(args: argparse.Namespace) -> None:
     """Document-field reconciliation gate over a JSONL batch (rat #89).
 
     Prints the batch report as one JSON object. Exit 0 when every
     document is released, 1 when any document is quarantined (the
     report still prints, naming each failed check and field), 2 on
-    input errors. A line that is not one JSON document quarantines
-    under the unknown source; it is never dropped from the accounting.
+    input errors. Ingestion streams with a per-line byte cap and the
+    policy document cap applied during ingestion, so memory stays
+    bounded regardless of file size: blank, unparseable, and
+    oversized lines quarantine under the unknown source, lines beyond
+    the document cap quarantine in aggregate, and no line is dropped
+    from the accounting. A file with no document lines at all is an
+    input error, not a vacuously released batch.
     """
     try:
         policy = ReconciliationPolicy()
@@ -2499,10 +2547,28 @@ def _run_reconcile(args: argparse.Namespace) -> None:
             policy = _dataclass_replace(policy, tolerance=Decimal(args.tolerance))
         if args.document_id_pattern is not None:
             policy = _dataclass_replace(policy, document_id_pattern=args.document_id_pattern)
-        raw_lines = Path(args.documents).read_bytes().splitlines()
+        if args.max_money_decimals is not None:
+            policy = _dataclass_replace(policy, max_money_decimals=args.max_money_decimals)
+        if args.max_documents is not None:
+            policy = _dataclass_replace(policy, max_documents=args.max_documents)
         items: list[object] = []
-        for number, raw_line in enumerate(raw_lines, start=1):
-            if not raw_line.strip():
+        overflow = 0
+        saw_document_line = False
+        for number, raw_line in _bounded_document_lines(args.documents):
+            if raw_line is not None and not raw_line.strip():
+                # A blank line where a document should be is a dropped
+                # extraction, not formatting noise: it quarantines.
+                if len(items) < policy.max_documents:
+                    items.append(unparseable_line_verdict(number))
+                else:
+                    overflow += 1
+                continue
+            saw_document_line = True
+            if len(items) >= policy.max_documents:
+                overflow += 1
+                continue
+            if raw_line is None:
+                items.append(unparseable_line_verdict(number))
                 continue
             try:
                 items.append(_parse_document_line(raw_line.decode("utf-8")))
@@ -2514,9 +2580,9 @@ def _run_reconcile(args: argparse.Namespace) -> None:
                 # the line quarantines, the batch and its accounting
                 # continue.
                 items.append(unparseable_line_verdict(number))
-        if not items:
+        if not saw_document_line:
             raise ValueError("documents file contains no documents")
-        report = reconcile_batch(items, policy)
+        report = reconcile_batch(items, policy, overflow_quarantined=overflow)
     except (OSError, TypeError, ValueError, InvalidOperation) as e:
         logger.error("Reconcile input error: %s", e)
         sys.exit(2)

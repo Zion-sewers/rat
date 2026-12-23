@@ -61,13 +61,29 @@ digits. Money fields are non-negative; credit notes and refunds (a
 legitimate negative-total document class) are out of scope for this
 gate and quarantine rather than pass under a sign convention nobody
 declared.
+
+The document schema is one declared invoice shape, closed on purpose:
+exactly the fields ``document_id``, ``source``, ``currency``,
+``order_date``, ``delivery_date``, ``line_items``, ``subtotal``,
+``tax``, ``discount``, ``total`` (line items: ``quantity``,
+``unit_price``, ``line_total``, optional ``description`` and
+``currency``), money bounded to ``policy.max_money_decimals`` decimal
+places (default 2). A document outside that shape quarantines; it is
+never partially trusted. Per-source rates group by the ``source``
+string declared inside the untrusted extraction, so attribution is
+only as trustworthy as the extractor that wrote it. The report
+partitions verdicts; it does not emit released payloads, so routing
+the released subset downstream is the operator's step. Verdicts are
+minted by this module only: a caller-constructed
+:class:`DocumentVerdict` passed to :func:`reconcile_batch` is treated
+as an untrusted record and quarantines, never as a checked result.
 """
 
 from __future__ import annotations
 
 import re
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import date
 from decimal import Decimal, localcontext
 from enum import Enum
@@ -96,10 +112,25 @@ _DEFAULT_MAX_QUANTITY = Decimal(1000000000000)
 _MAX_CAP = Decimal(1000000000000000000000000)
 _MAX_SIGNIFICANT_DIGITS = 30
 _ARITHMETIC_PRECISION = 80
+# A declared ID pattern is operator input, but a hostile pattern must
+# fail as a policy error, not crash or hang the gate: length is
+# capped, compile-time OverflowError/RecursionError become ValueError,
+# and document IDs are length-bounded before fullmatch. Residual: a
+# short pattern with nested quantifiers can still backtrack on a
+# bounded ID; Python re has no timeout, so pattern review stays the
+# operator's responsibility, stated here rather than hidden.
+_MAX_PATTERN_CHARS = 256
+# Failure lists are capped so a document with millions of unknown
+# fields cannot expand into a millions-entry report; the excess is
+# named as one limit failure with the count, never dropped silently.
+_MAX_UNKNOWN_FIELD_FAILURES = 32
+# Exponent magnitude cap: 0e999999 is exact zero with an absurd
+# written exponent; format contracts bound the written form too.
+_MAX_DECIMAL_EXPONENT = 40
 
-_MONEY_TEXT = re.compile(r"-?\d+(?:\.\d+)?")
+_MONEY_TEXT = re.compile(r"-?[0-9]+(?:\.[0-9]+)?")
 _CURRENCY_CODE = re.compile(r"[A-Z]{3}")
-_ISO_DATE = re.compile(r"\d{4}-\d{2}-\d{2}")
+_ISO_DATE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
 
 _DOCUMENT_FIELDS = frozenset(
     {
@@ -163,9 +194,11 @@ class ReconciliationPolicy:
     def __post_init__(self) -> None:
         if not isinstance(self.document_id_pattern, str) or not self.document_id_pattern:
             raise ValueError("document_id_pattern must be a non-empty string")
+        if len(self.document_id_pattern) > _MAX_PATTERN_CHARS:
+            raise ValueError(f"document_id_pattern exceeds {_MAX_PATTERN_CHARS} characters")
         try:
             re.compile(self.document_id_pattern)
-        except re.error as exc:
+        except (re.error, OverflowError, RecursionError) as exc:
             raise ValueError(f"document_id_pattern does not compile: {exc}") from exc
         if not isinstance(self.tolerance, Decimal) or not self.tolerance.is_finite():
             raise ValueError("tolerance must be a finite Decimal")
@@ -198,13 +231,23 @@ class CheckFailure:
         return {"check": self.check.value, "fields": list(self.fields), "detail": self.detail}
 
 
+_VERDICT_MINT: object = object()
+
+
 @dataclass(frozen=True)
 class DocumentVerdict:
-    """Release or quarantine for one extracted document."""
+    """Release or quarantine for one extracted document.
+
+    Verdicts are minted by this module (``_minted`` carries the module
+    sentinel). A caller-constructed verdict has no mint and is treated
+    by :func:`reconcile_batch` as an untrusted record, so the batch
+    seam never confuses an asserted result with a checked one.
+    """
 
     document_id: str | None
     source: str | None
     failures: tuple[CheckFailure, ...]
+    _minted: object = field(default=None, repr=False, compare=False)
 
     @property
     def released(self) -> bool:
@@ -244,14 +287,22 @@ class SourceReport:
 
 @dataclass(frozen=True)
 class BatchReport:
-    """Verdicts for a batch plus per-source pass/fail rates."""
+    """Verdicts for a batch plus per-source pass/fail rates.
+
+    ``overflow_quarantined`` counts batch lines beyond
+    ``policy.max_documents`` that the ingestion boundary counted
+    without parsing: they quarantine in aggregate under the unknown
+    source, so accounting covers every line while stored verdicts
+    stay bounded by the cap.
+    """
 
     verdicts: tuple[DocumentVerdict, ...]
     sources: tuple[SourceReport, ...]
+    overflow_quarantined: int = 0
 
     @property
     def total(self) -> int:
-        return len(self.verdicts)
+        return len(self.verdicts) + self.overflow_quarantined
 
     @property
     def released(self) -> int:
@@ -273,6 +324,7 @@ class BatchReport:
             "total": self.total,
             "released": self.released,
             "quarantined": self.quarantined,
+            "overflow_quarantined": self.overflow_quarantined,
             "sources": [source.to_dict() for source in self.sources],
             "documents": [verdict.to_dict() for verdict in self.verdicts],
         }
@@ -295,28 +347,38 @@ def unparseable_line_verdict(line_number: int) -> DocumentVerdict:
                 detail=f"line {line_number} is not a single JSON document object",
             ),
         ),
+        _minted=_VERDICT_MINT,
     )
 
 
 def reconcile_batch(
     verdicts_or_records: Iterable[object],
     policy: ReconciliationPolicy,
+    overflow_quarantined: int = 0,
 ) -> BatchReport:
     """Reconcile a batch and aggregate pass/fail rate per source.
 
-    Items may be extracted-document records or pre-built
-    :class:`DocumentVerdict` values (the CLI passes unparseable-line
-    verdicts through so no input line is dropped from the accounting).
-    A batch larger than ``policy.max_documents`` raises ``ValueError``
-    rather than silently reconciling a prefix.
+    Items may be extracted-document records or verdicts minted by
+    this module (the CLI passes unparseable-line verdicts through so
+    no input line is dropped from the accounting). A caller-built
+    :class:`DocumentVerdict` carries no mint and is reconciled as an
+    untrusted record, which quarantines it. More than
+    ``policy.max_documents`` items raises ``ValueError`` rather than
+    silently reconciling a prefix; an ingestion boundary that counts
+    excess lines without parsing them passes the count as
+    ``overflow_quarantined`` so they quarantine in aggregate.
     """
     if not isinstance(policy, ReconciliationPolicy):
         raise TypeError("policy must be a ReconciliationPolicy")
+    if isinstance(overflow_quarantined, bool) or not isinstance(overflow_quarantined, int):
+        raise TypeError("overflow_quarantined must be an int")
+    if overflow_quarantined < 0:
+        raise ValueError("overflow_quarantined must be non-negative")
     verdicts: list[DocumentVerdict] = []
     for item in verdicts_or_records:
         if len(verdicts) >= policy.max_documents:
             raise ValueError(f"batch exceeds max_documents={policy.max_documents}")
-        if isinstance(item, DocumentVerdict):
+        if isinstance(item, DocumentVerdict) and item._minted is _VERDICT_MINT:
             verdicts.append(item)
         else:
             verdicts.append(reconcile_document(item, policy))
@@ -351,6 +413,9 @@ def reconcile_batch(
         bucket[0] += 1
         if verdict.released:
             bucket[1] += 1
+    if overflow_quarantined:
+        bucket = counts.setdefault(_UNKNOWN_SOURCE, [0, 0])
+        bucket[0] += overflow_quarantined
     sources = tuple(
         SourceReport(
             source=source,
@@ -360,7 +425,11 @@ def reconcile_batch(
         )
         for source, (total, released) in sorted(counts.items())
     )
-    return BatchReport(verdicts=tuple(verdicts), sources=sources)
+    return BatchReport(
+        verdicts=tuple(verdicts),
+        sources=sources,
+        overflow_quarantined=overflow_quarantined,
+    )
 
 
 def reconcile_document(record: object, policy: ReconciliationPolicy) -> DocumentVerdict:
@@ -392,6 +461,7 @@ def _reconcile_document(record: object, policy: ReconciliationPolicy) -> Documen
                     detail="document record is not an object",
                 ),
             ),
+            _minted=_VERDICT_MINT,
         )
     fields: dict[str, object] = {}
     for key, value in record.items():
@@ -413,14 +483,7 @@ def _reconcile_document(record: object, policy: ReconciliationPolicy) -> Documen
                 detail=f"required field {name!r} is missing",
             )
         )
-    for name in sorted(fields.keys() - _DOCUMENT_FIELDS):
-        failures.append(
-            CheckFailure(
-                check=CheckCode.SCHEMA_UNKNOWN_FIELD,
-                fields=(name,),
-                detail=f"unknown field {name!r} is not dropped silently",
-            )
-        )
+    _unknown_field_failures(sorted(fields.keys() - _DOCUMENT_FIELDS), "", failures)
 
     document_id = _check_document_id(fields, policy, failures)
     source = _check_source(fields, policy, failures)
@@ -461,7 +524,37 @@ def _reconcile_document(record: object, policy: ReconciliationPolicy) -> Documen
             policy,
             failures,
         )
-    return DocumentVerdict(document_id=document_id, source=source, failures=tuple(failures))
+    return DocumentVerdict(
+        document_id=document_id,
+        source=source,
+        failures=tuple(failures),
+        _minted=_VERDICT_MINT,
+    )
+
+
+def _unknown_field_failures(names: list[str], prefix: str, failures: list[CheckFailure]) -> None:
+    """Name unknown fields, capped, with the excess counted not dropped."""
+    for name in names[:_MAX_UNKNOWN_FIELD_FAILURES]:
+        label = f"{prefix}.{name}" if prefix else name
+        failures.append(
+            CheckFailure(
+                check=CheckCode.SCHEMA_UNKNOWN_FIELD,
+                fields=(label,),
+                detail=f"unknown field {label} is not dropped silently",
+            )
+        )
+    excess = len(names) - _MAX_UNKNOWN_FIELD_FAILURES
+    if excess > 0:
+        failures.append(
+            CheckFailure(
+                check=CheckCode.LIMIT_EXCEEDED,
+                fields=(prefix,) if prefix else (),
+                detail=(
+                    f"{excess} further unknown fields not named individually; "
+                    "the document quarantines regardless"
+                ),
+            )
+        )
 
 
 def _check_document_id(
@@ -503,6 +596,7 @@ def _check_source(
     if (
         not isinstance(value, str)
         or not value.strip()
+        or value == _UNKNOWN_SOURCE
         or len(value) > policy.max_field_chars
         or any(ord(char) < 0x20 or 0xD800 <= ord(char) <= 0xDFFF for char in value)
     ):
@@ -575,8 +669,12 @@ def _parse_decimal(value: object, policy: ReconciliationPolicy) -> Decimal | Non
         parsed = Decimal(value)
     else:
         parsed = None
-    if parsed is not None and len(parsed.as_tuple().digits) > _MAX_SIGNIFICANT_DIGITS:
-        return None
+    if parsed is not None:
+        digits, exponent = parsed.as_tuple().digits, parsed.as_tuple().exponent
+        if len(digits) > _MAX_SIGNIFICANT_DIGITS:
+            return None
+        if isinstance(exponent, int) and abs(exponent) > _MAX_DECIMAL_EXPONENT:
+            return None
     return parsed
 
 
@@ -698,19 +796,15 @@ def _check_line_items(
                 )
             )
             usable = False
-        for name in sorted(item.keys() - _LINE_ITEM_FIELDS):
-            failures.append(
-                CheckFailure(
-                    check=CheckCode.SCHEMA_UNKNOWN_FIELD,
-                    fields=(f"{prefix}.{name}",),
-                    detail=f"unknown field {prefix}.{name} is not dropped silently",
-                )
-            )
+        _unknown_field_failures(sorted(item.keys() - _LINE_ITEM_FIELDS), prefix, failures)
         description = item.get("description")
         if "description" in item and (
             not isinstance(description, str)
             or len(description) > policy.max_field_chars
-            or any(0xD800 <= ord(char) <= 0xDFFF for char in description)
+            or any(
+                (ord(char) < 0x20 and char != "\t") or 0xD800 <= ord(char) <= 0xDFFF
+                for char in description
+            )
         ):
             failures.append(
                 CheckFailure(
