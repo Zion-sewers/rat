@@ -1972,6 +1972,50 @@ and exits 0 pass / 1 gate fail / 2 input error. Boundary:
 observations are caller-labeled; the module does not render images,
 run OCR, or judge response text.
 
+## Document-Field Reconciliation Gates (rat #89)
+
+Source: eval_9 ch.9, as recorded in the issue. Evidence: adaptation.
+The chapter contributes the failure classes (truncated invoice
+numbers, UNIT_PRICE confused with TOTAL_PRICE, misread digits) and the
+deterministic-validator mechanism; every default here is this unit's
+calibration, pinned by tests. Book identity is unverified, as the
+issue itself states.
+
+`src/mcp_guard/reconciliation.py` (stdlib-only) reconciles extracted
+structured documents before downstream release. Three check families,
+no model in the hot path: arithmetic consistency (quantity *
+unit_price against each line total, line totals against subtotal,
+subtotal + tax - discount against total, each within the policy
+tolerance, default one cent, capped at 1.00), cross-field coherence
+(delivery date not before order date, declared line currencies equal
+the document currency), and format contracts (document ID against the
+declared pattern, valid ISO calendar dates, three-letter uppercase
+currency code, exact-decimal money with bounded decimals, positive
+quantities). Money is exact decimal, never binary float: a float
+money value quarantines, and the CLI parses JSON numbers as Decimal.
+
+Any failed check quarantines the document with the check and the
+fields named. No field is ever adjusted to make the numbers
+reconcile, and silent field dropping is rejected: unknown fields,
+missing fields, duplicate JSON keys, and unparseable batch lines all
+quarantine instead of being ignored, overwritten, or dropped from the
+accounting. An explicit null is a malformed extraction, not an
+absent field, and quarantines under its format check; a repeated
+document_id within one batch quarantines the repeat. Amount and
+quantity magnitudes are policy-capped and arithmetic runs at widened
+precision, so no comparison silently rounds. The batch report carries the pass/fail rate per document
+source (vendor/template), so systematic extraction failures surface
+per source instead of averaging away. An empty batch does not pass
+vacuously.
+
+`mcp-guard reconcile --documents docs/examples/reconciliation.jsonl`
+prints the report and exits 0 released / 1 quarantined / 2 input
+error. Boundary: no document ingestion pipeline, OCR, or extraction
+substrate exists in this repo; the CLI is the release boundary an
+operator places between extraction output and downstream systems, and
+wiring it into a specific pipeline is the operator's step. Money
+fields are non-negative; credit notes quarantine rather than pass
+under an undeclared sign convention.
 ## Cross-Modality Emergent-Harm Probe Battery (rat #93)
 
 Source: "Machine Learning System Design Interview" notes ch.4
