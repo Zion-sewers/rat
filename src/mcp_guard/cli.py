@@ -81,6 +81,7 @@ from .quarantine import main as quarantine_main
 from .reconciliation import (
     ReconciliationPolicy,
     reconcile_batch,
+    reconcile_document,
     unparseable_line_verdict,
 )
 from .report import FuzzReport
@@ -562,7 +563,9 @@ def build_parser() -> argparse.ArgumentParser:
         "(rat #89): arithmetic consistency, cross-field coherence, and "
         "format contracts. Each document must carry exactly document_id, "
         "source, currency, order_date, delivery_date, line_items, "
-        "subtotal, tax, discount, and total; unknown or missing fields "
+        "subtotal, tax, discount, and total (line items: quantity, "
+        "unit_price, line_total, optional description and currency); "
+        "unknown or missing fields "
         "quarantine. Any failure quarantines the document with the "
         "failed check and fields named; no field is adjusted or dropped "
         "silently, and blank, unparseable, oversized, and over-cap lines "
@@ -2491,9 +2494,18 @@ def _parse_document_line(line: str) -> object:
     def _constant(name: str) -> object:
         raise ValueError(f"non-finite constant {name}")
 
+    def _float(text: str) -> Decimal:
+        # Bound the written number before Decimal materializes it: a
+        # 900k-digit coefficient is refused as unparseable instead of
+        # being built and then rejected by the magnitude caps. Any
+        # legitimate money or quantity fits far inside this bound.
+        if len(text) > 64:
+            raise ValueError("JSON number exceeds 64 written characters")
+        return Decimal(text)
+
     return json.loads(
         line,
-        parse_float=Decimal,
+        parse_float=_float,
         object_pairs_hook=_object,
         parse_constant=_constant,
     )
@@ -2571,7 +2583,11 @@ def _run_reconcile(args: argparse.Namespace) -> None:
                 items.append(unparseable_line_verdict(number))
                 continue
             try:
-                items.append(_parse_document_line(raw_line.decode("utf-8")))
+                record = _parse_document_line(raw_line.decode("utf-8"))
+                # Reconcile during ingestion and retain only the
+                # verdict: parsed documents never accumulate, so
+                # retained memory is verdict-sized at any batch cap.
+                items.append(reconcile_document(record, policy))
             except (ValueError, RecursionError, InvalidOperation):
                 # Not JSON, duplicate keys, non-finite constants,
                 # invalid UTF-8, nesting deep enough to exhaust the

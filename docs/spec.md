@@ -2038,7 +2038,21 @@ substrate exists in this repo; the CLI is the release boundary an
 operator places between extraction output and downstream systems, and
 wiring it into a specific pipeline is the operator's step. Money
 fields are non-negative; credit notes quarantine rather than pass
-under an undeclared sign convention.
+under an undeclared sign convention. Numeric bounds at defaults:
+tolerance 0.01 per comparison (capped at 1.00; aggregate line drift
+is bounded by line count times tolerance, 5.00 at the 500 line-item
+cap), amounts capped at 10^15, quantities at 10^12, 500 line items
+per document, 10000 documents per batch, 1 MB per batch line. A
+file with no document lines at all (empty or blank only) exits 2
+with no report rather than quarantining blanks into a batch that
+never existed. Document ID patterns with nested quantifiers,
+quantified alternation, or more than three unbounded repeats are
+refused at policy construction, IDs are length-bounded before
+matching, and a signal timer backstops the match on the Unix main
+thread; on Windows or in a worker thread the shape restrictions and
+length bound carry the whole match-time bound. The report records
+the policy it enforced.
+
 ## Cross-Modality Emergent-Harm Probe Battery (rat #93)
 
 Source: "Machine Learning System Design Interview" notes ch.4

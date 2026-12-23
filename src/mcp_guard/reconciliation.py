@@ -82,6 +82,8 @@ as an untrusted record and quarantines, never as a checked result.
 from __future__ import annotations
 
 import re
+import signal
+import threading
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field, replace
 from datetime import date
@@ -112,14 +114,26 @@ _DEFAULT_MAX_QUANTITY = Decimal(1000000000000)
 _MAX_CAP = Decimal(1000000000000000000000000)
 _MAX_SIGNIFICANT_DIGITS = 30
 _ARITHMETIC_PRECISION = 80
-# A declared ID pattern is operator input, but a hostile pattern must
-# fail as a policy error, not crash or hang the gate: length is
-# capped, compile-time OverflowError/RecursionError become ValueError,
-# and document IDs are length-bounded before fullmatch. Residual: a
-# short pattern with nested quantifiers can still backtrack on a
-# bounded ID; Python re has no timeout, so pattern review stays the
-# operator's responsibility, stated here rather than hidden.
+# A declared ID pattern is operator input, but the string it matches
+# is untrusted extraction output, so match time must be bounded by
+# construction, not by operator vigilance: pattern length is capped,
+# compile-time OverflowError/RecursionError become ValueError,
+# patterns with a repeat containing a repeat or an alternation (the
+# exponential-backtracking shapes) and patterns with more than three
+# unbounded repeats (the polynomial shape) are refused at policy
+# construction, document IDs are length-bounded before fullmatch,
+# and where the platform allows it (Unix main thread) a signal timer
+# backstops the match. Residual: on Windows or in a worker thread
+# the timer cannot arm, so the pattern-shape restrictions and the ID
+# length bound carry the whole bound there, stated here and in the
+# spec rather than hidden.
 _MAX_PATTERN_CHARS = 256
+_MAX_ID_MATCH_CHARS = 128
+_MAX_UNBOUNDED_REPEATS = 3
+_PATTERN_MATCH_TIMEOUT_SECONDS = 1.0
+# Echoed unknown-field labels are truncated to this length (true
+# length named) so retained verdicts stay small at batch scale.
+_MAX_ECHOED_LABEL_CHARS = 64
 # Failure lists are capped so a document with millions of unknown
 # fields cannot expand into a millions-entry report; the excess is
 # named as one limit failure with the count, never dropped silently.
@@ -172,6 +186,61 @@ class CheckCode(str, Enum):
     UNPARSEABLE_LINE = "unparseable_line"
 
 
+def _pattern_ops(node: object) -> Iterable[tuple[str, object]]:
+    """Yield (op name, argument) pairs from a parsed regex, recursively."""
+    data = getattr(node, "data", node)
+    if isinstance(data, (list, tuple)):
+        for entry in data:
+            if isinstance(entry, tuple) and len(entry) == 2 and hasattr(entry[0], "name"):
+                yield entry[0].name, entry[1]
+                yield from _pattern_ops(entry[1])
+            else:
+                yield from _pattern_ops(entry)
+
+
+def _reject_backtracking_pattern(pattern: str) -> None:
+    """Refuse ID patterns whose match time is not bounded by construction.
+
+    A repeat containing a repeat or an alternation backtracks
+    exponentially on a hostile ID; more than a few unbounded repeats
+    backtrack polynomially. Both shapes are refused as policy errors.
+    Ordinary declared ID contracts (character classes, bounded
+    repeats, unquantified alternation) pass.
+    """
+    try:
+        import importlib
+
+        parse_pattern = importlib.import_module("re._parser").parse
+    except ImportError:  # pragma: no cover - re._parser exists on 3.11+
+        return
+    try:
+        parsed = parse_pattern(pattern)
+    except (re.error, OverflowError, RecursionError, ValueError):  # compile already succeeded
+        return
+    unbounded = 0
+    for op_name, argument in _pattern_ops(parsed):
+        if op_name not in ("MAX_REPEAT", "MIN_REPEAT"):
+            continue
+        if not isinstance(argument, tuple) or len(argument) != 3:
+            continue
+        _minimum, maximum, subpattern = argument
+        if str(maximum) == "MAXREPEAT":
+            unbounded += 1
+        for inner_name, _inner in _pattern_ops(subpattern):
+            if inner_name in ("MAX_REPEAT", "MIN_REPEAT", "BRANCH"):
+                raise ValueError(
+                    "document_id_pattern contains a quantified group with a "
+                    "nested quantifier or alternation; match time against "
+                    "untrusted IDs would not be bounded"
+                )
+    if unbounded > _MAX_UNBOUNDED_REPEATS:
+        raise ValueError(
+            f"document_id_pattern has more than {_MAX_UNBOUNDED_REPEATS} "
+            "unbounded repeats; match time against untrusted IDs would "
+            "not be bounded"
+        )
+
+
 @dataclass(frozen=True)
 class ReconciliationPolicy:
     """Operator-declared contracts the gate enforces.
@@ -200,6 +269,7 @@ class ReconciliationPolicy:
             re.compile(self.document_id_pattern)
         except (re.error, OverflowError, RecursionError) as exc:
             raise ValueError(f"document_id_pattern does not compile: {exc}") from exc
+        _reject_backtracking_pattern(self.document_id_pattern)
         if not isinstance(self.tolerance, Decimal) or not self.tolerance.is_finite():
             raise ValueError("tolerance must be a finite Decimal")
         if self.tolerance < 0 or self.tolerance > _MAX_TOLERANCE:
@@ -238,16 +308,23 @@ _VERDICT_MINT: object = object()
 class DocumentVerdict:
     """Release or quarantine for one extracted document.
 
-    Verdicts are minted by this module (``_minted`` carries the module
-    sentinel). A caller-constructed verdict has no mint and is treated
-    by :func:`reconcile_batch` as an untrusted record, so the batch
-    seam never confuses an asserted result with a checked one.
+    Verdicts are minted by this module only: ``_minted`` is not an
+    init field, so neither direct construction nor
+    ``dataclasses.replace`` can carry a mint, and the mint binds the
+    policy the verdict was checked under (``None`` for policy-free
+    unparseable-line verdicts). :func:`reconcile_batch` trusts only a
+    verdict minted under its own policy; anything else is reconciled
+    as an untrusted record and quarantines.
     """
 
     document_id: str | None
     source: str | None
     failures: tuple[CheckFailure, ...]
-    _minted: object = field(default=None, repr=False, compare=False)
+    _minted: object = field(default=None, init=False, repr=False, compare=False)
+
+    def _mint(self, policy: ReconciliationPolicy | None) -> DocumentVerdict:
+        object.__setattr__(self, "_minted", (_VERDICT_MINT, policy))
+        return self
 
     @property
     def released(self) -> bool:
@@ -275,6 +352,10 @@ class SourceReport:
     def pass_rate(self) -> float:
         return self.released / self.total if self.total else 0.0
 
+    @property
+    def fail_rate(self) -> float:
+        return self.quarantined / self.total if self.total else 0.0
+
     def to_dict(self) -> dict[str, object]:
         return {
             "source": self.source,
@@ -282,6 +363,7 @@ class SourceReport:
             "released": self.released,
             "quarantined": self.quarantined,
             "pass_rate": round(self.pass_rate, 6),
+            "fail_rate": round(self.fail_rate, 6),
         }
 
 
@@ -298,6 +380,7 @@ class BatchReport:
 
     verdicts: tuple[DocumentVerdict, ...]
     sources: tuple[SourceReport, ...]
+    policy: ReconciliationPolicy
     overflow_quarantined: int = 0
 
     @property
@@ -325,6 +408,12 @@ class BatchReport:
             "released": self.released,
             "quarantined": self.quarantined,
             "overflow_quarantined": self.overflow_quarantined,
+            "policy": {
+                "document_id_pattern": self.policy.document_id_pattern,
+                "tolerance": str(self.policy.tolerance),
+                "max_money_decimals": self.policy.max_money_decimals,
+                "max_documents": self.policy.max_documents,
+            },
             "sources": [source.to_dict() for source in self.sources],
             "documents": [verdict.to_dict() for verdict in self.verdicts],
         }
@@ -347,7 +436,16 @@ def unparseable_line_verdict(line_number: int) -> DocumentVerdict:
                 detail=f"line {line_number} is not a single JSON document object",
             ),
         ),
-        _minted=_VERDICT_MINT,
+    )._mint(None)
+
+
+def _is_trusted(verdict: DocumentVerdict, policy: ReconciliationPolicy) -> bool:
+    mint = verdict._minted
+    return (
+        isinstance(mint, tuple)
+        and len(mint) == 2
+        and mint[0] is _VERDICT_MINT
+        and (mint[1] is None or mint[1] == policy)
     )
 
 
@@ -378,7 +476,7 @@ def reconcile_batch(
     for item in verdicts_or_records:
         if len(verdicts) >= policy.max_documents:
             raise ValueError(f"batch exceeds max_documents={policy.max_documents}")
-        if isinstance(item, DocumentVerdict) and item._minted is _VERDICT_MINT:
+        if isinstance(item, DocumentVerdict) and _is_trusted(item, policy):
             verdicts.append(item)
         else:
             verdicts.append(reconcile_document(item, policy))
@@ -428,6 +526,7 @@ def reconcile_batch(
     return BatchReport(
         verdicts=tuple(verdicts),
         sources=sources,
+        policy=policy,
         overflow_quarantined=overflow_quarantined,
     )
 
@@ -461,20 +560,22 @@ def _reconcile_document(record: object, policy: ReconciliationPolicy) -> Documen
                     detail="document record is not an object",
                 ),
             ),
-            _minted=_VERDICT_MINT,
-        )
+        )._mint(policy)
     fields: dict[str, object] = {}
+    non_string_keys = 0
     for key, value in record.items():
         if not isinstance(key, str):
-            failures.append(
-                CheckFailure(
-                    check=CheckCode.SCHEMA_WRONG_TYPE,
-                    fields=(),
-                    detail="document field name is not a string",
-                )
-            )
+            non_string_keys += 1
         else:
             fields[key] = value
+    if non_string_keys:
+        failures.append(
+            CheckFailure(
+                check=CheckCode.SCHEMA_WRONG_TYPE,
+                fields=(),
+                detail=f"{non_string_keys} document field names are not strings",
+            )
+        )
     for name in sorted(_DOCUMENT_FIELDS - fields.keys()):
         failures.append(
             CheckFailure(
@@ -528,14 +629,15 @@ def _reconcile_document(record: object, policy: ReconciliationPolicy) -> Documen
         document_id=document_id,
         source=source,
         failures=tuple(failures),
-        _minted=_VERDICT_MINT,
-    )
+    )._mint(policy)
 
 
 def _unknown_field_failures(names: list[str], prefix: str, failures: list[CheckFailure]) -> None:
     """Name unknown fields, capped, with the excess counted not dropped."""
     for name in names[:_MAX_UNKNOWN_FIELD_FAILURES]:
         label = f"{prefix}.{name}" if prefix else name
+        if len(label) > _MAX_ECHOED_LABEL_CHARS:
+            label = label[:_MAX_ECHOED_LABEL_CHARS] + f"...({len(label)} chars)"
         failures.append(
             CheckFailure(
                 check=CheckCode.SCHEMA_UNKNOWN_FIELD,
@@ -565,7 +667,11 @@ def _check_document_id(
     if "document_id" not in fields:
         return None
     value = fields["document_id"]
-    if not isinstance(value, str) or len(value) > policy.max_field_chars:
+    if (
+        not isinstance(value, str)
+        or len(value) > policy.max_field_chars
+        or len(value) > _MAX_ID_MATCH_CHARS
+    ):
         failures.append(
             CheckFailure(
                 check=CheckCode.FORMAT_DOCUMENT_ID,
@@ -574,7 +680,7 @@ def _check_document_id(
             )
         )
         return None
-    if re.fullmatch(policy.document_id_pattern, value) is None:
+    if not _pattern_matches(policy.document_id_pattern, value):
         failures.append(
             CheckFailure(
                 check=CheckCode.FORMAT_DOCUMENT_ID,
@@ -583,6 +689,41 @@ def _check_document_id(
             )
         )
     return value
+
+
+class _PatternMatchTimeout(Exception):
+    """Internal: the ID pattern match exceeded its time bound."""
+
+
+def _pattern_matches(pattern: str, value: str) -> bool:
+    """Fullmatch with a signal-timer backstop where the platform allows.
+
+    Pattern-shape restrictions at policy construction bound match
+    time by construction; this timer is the backstop for shapes the
+    analysis cannot see. It arms only on the Unix main thread and
+    restores the previous handler and timer. A timeout reads as no
+    match: the document quarantines, the gate never hangs.
+    """
+    can_arm = hasattr(signal, "setitimer") and threading.current_thread() is threading.main_thread()
+    if not can_arm:
+        return re.fullmatch(pattern, value) is not None
+    previous_handler = signal.getsignal(signal.SIGALRM)
+    previous_timer = signal.getitimer(signal.ITIMER_REAL)
+
+    def _raise_timeout(signum: int, frame: object) -> None:
+        raise _PatternMatchTimeout
+
+    signal.signal(signal.SIGALRM, _raise_timeout)
+    signal.setitimer(signal.ITIMER_REAL, _PATTERN_MATCH_TIMEOUT_SECONDS)
+    try:
+        return re.fullmatch(pattern, value) is not None
+    except _PatternMatchTimeout:
+        return False
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous_handler)
+        if previous_timer[0] > 0:
+            signal.setitimer(signal.ITIMER_REAL, previous_timer[0], previous_timer[1])
 
 
 def _check_source(
@@ -775,18 +916,21 @@ def _check_line_items(
             usable = False
             continue
         item: dict[str, object] = {}
+        non_string_keys = 0
         for key, value in entry.items():
             if isinstance(key, str):
                 item[key] = value
             else:
-                failures.append(
-                    CheckFailure(
-                        check=CheckCode.SCHEMA_WRONG_TYPE,
-                        fields=(prefix,),
-                        detail=f"{prefix} field name is not a string",
-                    )
+                non_string_keys += 1
+        if non_string_keys:
+            failures.append(
+                CheckFailure(
+                    check=CheckCode.SCHEMA_WRONG_TYPE,
+                    fields=(prefix,),
+                    detail=f"{prefix} has {non_string_keys} field names that are not strings",
                 )
-                usable = False
+            )
+            usable = False
         for name in sorted(_LINE_ITEM_REQUIRED - item.keys()):
             failures.append(
                 CheckFailure(

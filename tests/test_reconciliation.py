@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import dataclasses
 import json
 from decimal import Decimal
 from pathlib import Path
@@ -623,3 +624,75 @@ def test_cli_max_money_decimals_flag_releases_three_decimal_money(
     capsys.readouterr()
     main(["reconcile", "--documents", str(batch), "--max-money-decimals", "3"])
     assert json.loads(capsys.readouterr().out)["passed"] is True
+
+
+def test_replace_forged_verdict_quarantines() -> None:
+    # dataclasses.replace must not carry the mint: a quarantined
+    # verdict edited into a released one is an untrusted record.
+    quarantined = unparseable_line_verdict(1)
+    forged = dataclasses.replace(
+        quarantined, document_id="INV-9999", source="vendor-a/invoice-v3", failures=()
+    )
+    report = reconcile_batch([forged], POLICY)
+    assert report.released == 0
+    assert report.quarantined == 1
+
+
+def test_verdict_minted_under_other_policy_quarantines() -> None:
+    lax = ReconciliationPolicy(tolerance=Decimal("1.00"))
+    doc = _doc()
+    doc["total"] = "28.54"  # one unit over: passes lax, fails strict
+    minted_lax = reconcile_document(doc, lax)
+    assert minted_lax.released
+    report = reconcile_batch([minted_lax], POLICY)
+    assert report.released == 0
+    same_policy = reconcile_batch([reconcile_document(_doc(), POLICY)], POLICY)
+    assert same_policy.released == 1
+
+
+def test_backtracking_document_id_patterns_refused() -> None:
+    for pattern in ("(a+)+$", "([A-Z]+-?)+[0-9]+", "(a|aa)+$", "a*a*a*a*b"):
+        with pytest.raises(ValueError):
+            ReconciliationPolicy(document_id_pattern=pattern)
+    for pattern in (r"[A-Z0-9][A-Z0-9-]{1,30}[A-Z0-9]", r"(INV|CR)-[0-9]+", r"[A-Z]+-[0-9]+"):
+        ReconciliationPolicy(document_id_pattern=pattern)
+
+
+def test_unknown_field_label_echo_is_truncated() -> None:
+    doc = _doc()
+    doc["x" * 5000] = 1
+    verdict = reconcile_document(doc, POLICY)
+    assert not verdict.released
+    for failure in verdict.failures:
+        assert len(failure.detail) < 200
+        for name in failure.fields:
+            assert len(name) < 100
+
+
+def test_report_records_policy_and_fail_rate() -> None:
+    report = reconcile_batch([_doc(), unparseable_line_verdict(2)], POLICY)
+    payload = report.to_dict()
+    policy = payload["policy"]
+    assert isinstance(policy, dict)
+    assert policy["tolerance"] == "0.01"
+    assert policy["max_money_decimals"] == 2
+    sources = payload["sources"]
+    assert isinstance(sources, list)
+    for source in sources:
+        assert isinstance(source, dict)
+        assert "fail_rate" in source
+
+
+def test_cli_huge_digit_number_quarantines_not_materializes(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    line = json.dumps(_doc()).replace('"27.54"', "1" * 100_000 + ".0")
+    batch = tmp_path / "docs.jsonl"
+    batch.write_text(line + "\n" + json.dumps(_doc()) + "\n", encoding="utf-8")
+    with pytest.raises(SystemExit) as quarantined:
+        main(["reconcile", "--documents", str(batch)])
+    assert quarantined.value.code == 1
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["total"] == 2
+    assert payload["released"] == 1
+    assert payload["quarantined"] == 1

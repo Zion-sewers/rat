@@ -4417,6 +4417,42 @@ DEFAULTS: list[Default] = [
     ),
     # --- reconciliation.py + cli reconcile (rat #89) ---------------------
     Default(
+        id="reconciliation:_pattern_matches:except:_PatternMatchTimeout",
+        kind="except-path",
+        value="_PatternMatchTimeout",
+        rationale=(
+            "A document ID pattern match that exceeds its time bound "
+            "reads as no match, so the document quarantines and the "
+            "gate never hangs on untrusted extraction output."
+        ),
+        location="src/mcp_guard/reconciliation.py",
+    ),
+    Default(
+        id="reconciliation:_reject_backtracking_pattern:except:(re.error, OverflowError, RecursionError, ValueError)",
+        kind="except-path",
+        value="(re.error, OverflowError, RecursionError, ValueError)",
+        rationale=(
+            "Pattern-shape analysis is a bound on top of a successful "
+            "compile; if the private parser ever disagrees with the "
+            "compiler, the pattern-length cap, ID length bound, and "
+            "match timer still carry the bound instead of crashing "
+            "policy construction."
+        ),
+        location="src/mcp_guard/reconciliation.py",
+    ),
+    Default(
+        id="reconciliation:_reject_backtracking_pattern:except:ImportError",
+        kind="except-path",
+        value="ImportError",
+        rationale=(
+            "re._parser exists on every supported Python; if a future "
+            "runtime removes it, shape analysis is skipped and the "
+            "remaining bounds carry match time rather than the gate "
+            "failing to start."
+        ),
+        location="src/mcp_guard/reconciliation.py",
+    ),
+    Default(
         id="reconciliation:reconcile_batch:param:overflow_quarantined",
         kind="param-default",
         value="0",
