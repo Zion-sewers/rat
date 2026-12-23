@@ -164,7 +164,7 @@ jobs:
       - name: Install dependencies
         run: uv pip install -e ".[dev]" --system
       - name: Restore quarantine streak state
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         with:
           path: quarantine-streaks.json
           key: quarantine-streaks-${{ github.run_id }}-${{ github.run_attempt }}
@@ -176,7 +176,7 @@ jobs:
         run: mcp-guard quarantine-audit --records quarantine.json --streaks quarantine-streaks.json --tracker github
       - name: Save quarantine streak state
         if: always()
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v6
         with:
           path: quarantine-streaks.json
           key: quarantine-streaks-${{ github.run_id }}-${{ github.run_attempt }}
